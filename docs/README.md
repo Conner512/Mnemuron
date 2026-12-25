@@ -37,6 +37,7 @@ Start with the local API, then choose an adapter. A deployment guide or versione
 
 ## Implementation notes
 
+- [Memory workflow review](memory-workflows-review.md) (Chinese) covers retrieval, console revision checks, Web MCP pagination and handoff reliability.
 - [Memory-first modules](memory-first-v0.1/README.md): independent memory, private storage, revisions, provider contracts, leased workers, source-grounded summaries and optional vector search. Model/vector services remain opt-in; synthetic tests are not production acceptance.
 - [Memory pipeline reliability](memory-pipeline-reliability.md) (Chinese): faithful extraction, grounded keywords, request-budgeted compression, resumable vector chunks and bounded, filterable memory maps.
 - [ChatGPT core foundation](chatgpt-core-foundation-v0.1.md) and [core correctness](core-correctness-v0.2.md).
