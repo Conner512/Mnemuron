@@ -220,5 +220,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const { server } = createAuthorizationServer(config, { isolated, logger: (event) => console.log(JSON.stringify(event)) });
     server.listen(config.listen.port, config.listen.host);
     for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => server.close());
-  } catch { console.error("OAuth startup refused. Validate configuration and private file permissions with the local admin CLI."); process.exitCode = 1; }
+  } catch (error) {
+    const error_code = ['AUTH_LEASE_BUSY', 'AUTH_LEASE_INVALID', 'AUTH_LEASE_CHANGED'].includes(error?.code)
+      ? error.code : 'OAUTH_STARTUP_REFUSED';
+    console.error(JSON.stringify({ component: 'oauth', error_code }));
+    process.exitCode = 1;
+  }
 }

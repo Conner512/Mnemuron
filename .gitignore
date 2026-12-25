@@ -64,6 +64,8 @@ coverage/
 credentials/
 
 # Runtime databases and logs.
+*.process-lock
+*.process-guard
 *.sqlite
 *.sqlite3
 *.db

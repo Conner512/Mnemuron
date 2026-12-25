@@ -135,7 +135,22 @@ MNEMURON_OAUTH_CONFIG=/etc/mnemuron-oauth/auth.runtime.json node services/oauth/
 MNEMURON_WEB_CONFIG=/etc/mnemuron-web/gateway.runtime.json node adapters/chatgpt-web/src/server.mjs
 ```
 
-Use the supplied service-unit templates only after replacing their install/runtime paths. `SIGTERM` closes each component normally. The AS permits one process per database; a dead-process lock can be recovered after an abnormal exit. Do not run multiple AS instances, an alternate writer, or rolling replicas against the same authorization database.
+Use the supplied service-unit templates only after replacing their install/runtime paths. `SIGTERM` closes each component normally. Run a single authorization server for each database. Stop it before migration and avoid rolling replicas against the same database.
+
+### Exclusive startup and crash recovery
+
+The server and migration CLI take an exclusive SQLite transaction on an empty, private `.process-guard` file next to the authorization database. The identity worker and console operator use a separate guard next to the worker configuration. The transaction touches no application data. A local filesystem with working SQLite file locks is required. The guard inode persists across clean restarts and the operating system releases its lock when the holder exits, including a crash or reboot.
+
+A `.process-lock` marker blocks older binaries while the new service is running. Stop the previous version before upgrading. The new owner reclaims a previous v2 marker only after acquiring the guard. For an old numeric marker it checks the recorded PID. On Linux, a permission denial requires independent evidence of an earlier boot and a different process owner before reclamation.
+
+| Startup code | Operator check |
+| --- | --- |
+| `AUTH_LEASE_BUSY` | Check the running server, migration and worker for the same path. A legacy owner whose exit cannot be proven also blocks startup. |
+| `AUTH_LEASE_INVALID` | Verify private directory ownership, regular single-link files, permissions and marker format. |
+| `AUTH_LEASE_CHANGED` | Check for unexpected marker replacements or external cleanup. |
+| `OAUTH_STARTUP_REFUSED` | Validate the runtime configuration, database and private file access. |
+
+Never remove or replace a guard while a process might hold it. Exclude both runtime files from copied backups. For rollback, stop the new process cleanly and verify the marker is gone before starting an earlier binary. Check both the authorization server and gateway readiness, then test a real authenticated tool call.
 
 Both services validate the public `Host` even on loopback probes. For a local readiness request, supply the **actual configured hostname** as the Host header. `/livez` means the process responds. AS `/readyz` checks the owner, database integrity, and a small committed write probe in the auth database. Gateway `/readyz` checks discovery and its mapping, plus Core identity/search readiness in `readonly`. Keep all health routes out of the public ingress. A green readiness response is not a successful OAuth grant or ChatGPT tool call.
 
