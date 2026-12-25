@@ -125,7 +125,7 @@ class ResumeStoreTests(unittest.TestCase):
                 calls.append((method, endpoint, body))
                 return {"inserted": 1, "duplicate": 0, "event_id": body["event_id"], "delivery": {
                     "resume_id": finished["record"]["resume_id"], "preview_version": body["preview_version"],
-                    "attempts": [{**{key: body[key] for key in ("attempt_id", "session_id", "turn_id", "workstream_id")},
+                    "attempts": [{**{key: body[key] for key in ("attempt_id", "session_id", "turn_id", "workstream_id", "injection_method")},
                                   "acknowledged_at": body["occurred_at"], "ack_complete": True, "event_ids": [body["event_id"]]}]}}
             client.request = accept
             result = client.flush_injection_event_outbox()

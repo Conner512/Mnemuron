@@ -1058,23 +1058,6 @@ function stageConfirmedPacket(dataDir, packet, sessionId, runtimeEnv) {
   return { taskScope, adapterInjection };
 }
 
-function centralDeliveryAcceptance(claimed, response) {
-  const delivery = response?.delivery;
-  const acceptedWrite = response?.inserted === 1 || response?.duplicate === 1;
-  if (!acceptedWrite) return { accepted: false, reason: "receipt_write_not_confirmed" };
-  if (delivery?.resume_id !== claimed.resume_id
-      || delivery?.preview_version !== claimed.preview_version) {
-    return { accepted: false, reason: "resume_identity_mismatch" };
-  }
-  if (delivery?.latest_receipt?.receipt_id !== claimed.receipt_id) {
-    return { accepted: false, reason: "receipt_identity_mismatch" };
-  }
-  if (delivery.status !== "in_flight" || delivery.ack_complete !== false) {
-    return { accepted: false, reason: "central_delivery_state_not_deliverable" };
-  }
-  return { accepted: true, reason: null };
-}
-
 function deliveryReconciliationResult(claimed, centralReceipt, reason) {
   return {
     status: "delivery_reconciliation_required",
@@ -1184,6 +1167,9 @@ async function takePendingResume(args, runtimeEnv) {
       try {
         centralReceipt = await submitDeliveryReceipt(claimed.resume_id, receipt, runtimeEnv);
       } catch (error) {
+        if (error.reconciliationReason) {
+          return deliveryReconciliationResult(claimed, error.responseData, error.reconciliationReason);
+        }
         if(error.statusCode===409&&ownsMcpResumeDeliveryLock(deliveryLock)
           &&cancelStaleConsoleResumeDelivery(dataDir,claimed,error.errorCode)){
           return {status:"delivery_cancelled",resume_id:claimed.resume_id,preview_version:claimed.preview_version,receipt_id:claimed.receipt_id,
@@ -1199,14 +1185,6 @@ async function takePendingResume(args, runtimeEnv) {
           error: error.message,
           compatibility_mode: RESUME_INJECTION_MODE,
         };
-      }
-      const acceptance = centralDeliveryAcceptance(claimed, centralReceipt);
-      if (!acceptance.accepted) {
-        return deliveryReconciliationResult(
-          claimed,
-          centralReceipt,
-          acceptance.reason,
-        );
       }
     }
     if (!ownsMcpResumeDeliveryLock(deliveryLock)) {

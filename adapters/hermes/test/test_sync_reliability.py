@@ -145,18 +145,71 @@ class SyncReliabilityTests(unittest.TestCase):
             self.assertLess(time.monotonic()-start,.6)
         self.assertNotIn('/200',hits)
 
+    def injection(self, phase="acknowledged"):
+        identity = {"attempt_id": "attempt", "session_id": "a", "turn_id": "turn-a",
+                    "workstream_id": "w", "injection_method": "synthetic"}
+        payload = {**identity, "event_id": "event", "preview_version": 1, "phase": phase,
+                   "occurred_at": "2026-01-01T00:00:00Z"}
+        attempt = {**identity, phase + "_at": payload["occurred_at"], "event_ids": ["event"],
+                   "ack_complete": phase == "acknowledged", "status": "in_flight" if phase == "injected" else phase}
+        reply = {"event_id": "event", "inserted": 1, "duplicate": 0,
+                 "delivery": {"resume_id": "resume", "preview_version": 1, "attempts": [attempt]}}
+        return {"resume_id": "resume", "payload": payload}, reply
+
+    def test_no_replay_of_terminal_injection(self):
+        item, reply = self.injection("injected")
+        reply.update(inserted=0, duplicate=1)
+        validate_acceptance("injection", item, reply)
+        reply["delivery"]["attempts"][0].update(status="failed", failed_at="2026-01-01T00:00:01Z",
+                                                event_ids=["event", "failure"])
+        with self.assertRaises(RuntimeError) as caught:
+            validate_acceptance("injection", item, reply)
+        self.assertEqual(caught.exception.error_code, "RECEIPT_MISMATCH")
+
     def test_exact_injection_response_and_false_acceptance(self):
-        payload={'attempt_id':'attempt','event_id':'event','preview_version':1,'session_id':'a','turn_id':'turn-a','workstream_id':'w','occurred_at':'2026-01-01T00:00:00Z','phase':'acknowledged'}
-        item={'resume_id':'resume','payload':payload}
-        correct={'event_id':'event','inserted':1,'duplicate':0,'delivery':{'resume_id':'resume','preview_version':1,'attempts':[{'attempt_id':'attempt','session_id':'a','turn_id':'turn-a','workstream_id':'w','acknowledged_at':payload['occurred_at'],'event_ids':['event'],'ack_complete':True}]}}
-        validate_acceptance('injection',item,correct)
-        for field in ('attempt_id','session_id','turn_id','workstream_id','acknowledged_at'):
-            bad=copy.deepcopy(correct);bad['delivery']['attempts'][0][field]='wrong'
-            with self.assertRaises(RuntimeError): validate_acceptance('injection',item,bad)
-        directory=self.root/'injection';file=directory/'receipt.json';immutable_envelope(file,item)
-        result=flush_queue(queue_items(directory,'injection'),root=self.root,credential='test',send=lambda _: {'ok':True})
-        self.assertEqual(result['flushed'],0);self.assertTrue(file.exists())
-        self.assertEqual(queue_summary(queue_items(directory,'injection'))['counts']['blocked_reconciliation'],1)
+        item, correct = self.injection()
+        validate_acceptance("injection", item, correct)
+        for field in ("attempt_id", "session_id", "turn_id", "workstream_id", "injection_method", "acknowledged_at"):
+            bad = copy.deepcopy(correct)
+            bad["delivery"]["attempts"][0][field] = "wrong"
+            with self.assertRaises(RuntimeError):
+                validate_acceptance("injection", item, bad)
+        attempt = correct["delivery"]["attempts"][0]
+        for patch in ({"inserted": 2, "duplicate": -1}, {"inserted": True}, {"duplicate": None}):
+            with self.subTest(patch=patch):
+                with self.assertRaises(RuntimeError) as caught:
+                    validate_acceptance("injection", item, {**correct, **patch})
+                self.assertEqual(caught.exception.error_code, "RECEIPT_MISMATCH")
+        for records in (None, {}, [None], [attempt, attempt], [{**attempt, "event_ids": "another-event"}],
+                        [{**attempt, "event_ids": ["event", "event"]}], [{**attempt, "ack_complete": False}]):
+            with self.subTest(records=records):
+                with self.assertRaises(RuntimeError) as caught:
+                    validate_acceptance("injection", item, {**correct, "delivery": {**correct["delivery"], "attempts": records}})
+                self.assertEqual(caught.exception.error_code, "RECEIPT_MISMATCH")
+
+    def test_predecessor_does_not_reset_mismatched_ack(self):
+        item, correct = self.injection()
+        directory = self.root / "injection"
+        file = directory / "receipt.json"
+        immutable_envelope(file, item)
+        raw = file.read_bytes()
+        def run(send):
+            return flush_queue(queue_items(directory, "injection"), root=self.root, credential="test",
+                               predecessors=queue_items(self.outbox, "event"), send=send)
+        wrong = copy.deepcopy(correct)
+        wrong["delivery"]["attempts"][0]["event_ids"] = "another-event"
+        self.assertEqual(run(lambda _: wrong)["flushed"], 0)
+        self.assertEqual(queue_summary(queue_items(directory, "injection"))["counts"]["blocked_reconciliation"], 1)
+        older = self.enqueue("earlier", "a", "2025-12-31T23:59:59Z")
+        calls = []
+        def unexpected(item):
+            calls.append(item)
+            return correct
+        self.assertEqual(run(unexpected)["flushed"], 0)
+        older.unlink()
+        self.assertEqual(run(unexpected)["flushed"], 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(file.read_bytes(), raw)
 
     def test_two_process_flush_and_dead_owner_recovery(self):
         self.enqueue('event')

@@ -106,17 +106,17 @@ test('Q-05..06 Q-08 HTML status, redirect, bounded streaming and safe diagnostic
 });
 
 function receiptItem() {
-  const payload={receipt_event_id:'event-ack',receipt_id:'receipt-1',preview_version:1,phase:'acknowledged',session_id:'a',turn_id:'turn-a',workstream_id:'work-a',occurred_at:'2026-01-01T00:00:00Z'};
+  const payload={receipt_event_id:'event-ack',receipt_id:'receipt-1',delivery_method:'synthetic',preview_version:1,phase:'acknowledged',session_id:'a',turn_id:'turn-a',workstream_id:'work-a',occurred_at:'2026-01-01T00:00:00Z'};
   return {resume_id:'resume-1',payload};
 }
 function receiptResponse(item) {
   const p=item.payload;
-  return {inserted:1,duplicate:0,receipt_event_id:p.receipt_event_id,delivery:{resume_id:item.resume_id,preview_version:p.preview_version,receipts:[{receipt_id:p.receipt_id,session_id:p.session_id,turn_id:p.turn_id,workstream_id:p.workstream_id,ack_complete:true,acknowledged_at:p.occurred_at,receipt_event_ids:[p.receipt_event_id]}]}};
+  return {inserted:1,duplicate:0,receipt_event_id:p.receipt_event_id,delivery:{resume_id:item.resume_id,preview_version:p.preview_version,receipts:[{receipt_id:p.receipt_id,delivery_method:p.delivery_method,session_id:p.session_id,turn_id:p.turn_id,workstream_id:p.workstream_id,ack_complete:true,acknowledged_at:p.occurred_at,receipt_event_ids:[p.receipt_event_id]}]}};
 }
 test('Q-10..11 exact Receipt ownership, false 2xx and only provable 409 replay accepted',async t=>{
   const f=await memoryFixture(t),item=receiptItem(),correct=receiptResponse(item);
   validateAcceptance('receipt',item,correct);
-  for(const field of ['receipt_id','session_id','turn_id','workstream_id']) {
+  for(const field of ['receipt_id','session_id','turn_id','workstream_id','delivery_method']) {
     const wrong=structuredClone(correct);wrong.delivery.receipts[0][field]='wrong';
     assert.throws(()=>validateAcceptance('receipt',item,wrong),e=>e.errorCode==='RECEIPT_MISMATCH');
   }

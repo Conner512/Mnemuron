@@ -29,7 +29,7 @@ async function fixture(t, responseDelay=1200, accept=true) {
         res.writeHead(202,{'content-type':'application/json'});
         const result=body.event?{status:'accepted',received:1,inserted:1-duplicate,duplicate,accepted_event_ids:[accept?id:'wrong-event']}:
           {receipt_event_id:body.receipt_event_id,inserted:1,duplicate:0,delivery:{resume_id:'synthetic-resume',preview_version:body.preview_version,receipts:[{
-            receipt_id:body.receipt_id,session_id:body.session_id,workstream_id:body.workstream_id,turn_id:body.turn_id,
+            receipt_id:body.receipt_id,delivery_method:body.delivery_method,session_id:body.session_id,workstream_id:body.workstream_id,turn_id:body.turn_id,
             acknowledged_at:body.occurred_at,ack_complete:true,receipt_event_ids:[body.receipt_event_id]}]}};
         res.end(JSON.stringify(result));
       },responseDelay);timers.add(timer);

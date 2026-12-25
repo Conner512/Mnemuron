@@ -28,6 +28,8 @@ next ordinary user turn
 
 The local state is stored in mode `0700` directories and `0600` files. The MCP server accepts a session only after a Codex Hook has attested it locally. A confirmation result never returns injectable Resume context. A delivery is not returned if Mnemuron server cannot accept or idempotently recognize its `delivered` receipt.
 
+Before handing off context, the adapter requires exactly one insertion or duplicate and one matching receipt in the server history. The latest receipt must describe the same in-flight delivery with the same event, version, session, destination, method and timestamp. It must have no host turn or completion evidence yet. A mismatched success response requires reconciliation and cannot authorize context return. A queued completion with conflicting evidence stays on disk and automatic replay stops.
+
 ## Mnemuron server API
 
 - `POST /v1/resume/:id/delivery-receipts`

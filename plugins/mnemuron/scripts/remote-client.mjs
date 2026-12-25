@@ -107,30 +107,29 @@ export async function rememberRemote(env, body) {
   }
 }
 
+function postItem(kind, item, env) {
+  const endpoint = kind === "event" ? "/v1/events"
+    : `/v1/resume/${encodeURIComponent(item.resume_id)}/${kind === "receipt" ? "delivery-receipts" : "injection-events"}`;
+  return remoteRequest(env, "POST", endpoint, item.payload);
+}
+
+// Queued writes use the same validator inside flushQueue, including proven 409 replays.
+async function submitItem(kind, item, env) {
+  const result = await postItem(kind, item, env);
+  validateAcceptance(kind, item, result);
+  return result;
+}
+
 export function submitEvent(event, env = process.env) {
-  return remoteRequest(env, "POST", "/v1/events", eventEnvelope(event, env));
+  return submitItem("event", { payload: eventEnvelope(event, env) }, env);
 }
 
-export async function submitInjectionEvent(resumeId, payload, env = process.env) {
-  const result=await remoteRequest(
-    env,
-    "POST",
-    `/v1/resume/${encodeURIComponent(resumeId)}/injection-events`,
-    payload,
-  );
-  validateAcceptance('injection',{resume_id:resumeId,payload},result);
-  return result;
+export function submitInjectionEvent(resumeId, payload, env = process.env) {
+  return submitItem("injection", { resume_id: resumeId, payload }, env);
 }
 
-export async function submitDeliveryReceipt(resumeId, payload, env = process.env) {
-  const result=await remoteRequest(
-    env,
-    "POST",
-    `/v1/resume/${encodeURIComponent(resumeId)}/delivery-receipts`,
-    payload,
-  );
-  if(payload.phase!=='delivered')validateAcceptance('receipt',{resume_id:resumeId,payload},result);
-  return result;
+export function submitDeliveryReceipt(resumeId, payload, env = process.env) {
+  return submitItem("receipt", { resume_id: resumeId, payload }, env);
 }
 
 export async function flushDeliveryReceiptOutbox(env = process.env) {
@@ -167,7 +166,7 @@ async function flushKind(kind,env,reconcileEventIds) {
     reconcileEventIds,
     predecessors:[...Object.entries(queueDirectories).filter(([other])=>other!==kind).flatMap(([other,dir])=>queueItems(path.join(root,dir),other)),
       ...(reconcileEventIds?allItems.filter(item=>!items.includes(item)):[])],
-    send:item=>kind==='event'?remoteRequest(runtimeEnv,'POST','/v1/events',item.payload):kind==='injection'?submitInjectionEvent(item.resume_id,item.payload,runtimeEnv):submitDeliveryReceipt(item.resume_id,item.payload,runtimeEnv),
+    send: item => postItem(kind, item, runtimeEnv),
     quarantine:kind==='event'?(item,error)=>quarantineOutboxItem(root,item.filePath,error):null,
     accepted:item=>{if(kind==='receipt'&&item.payload.phase==='acknowledged')markMcpDeliveryAcknowledgementReported(root,item.payload.receipt_event_id);},
   });

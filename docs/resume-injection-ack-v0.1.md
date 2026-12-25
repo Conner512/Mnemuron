@@ -38,6 +38,8 @@ The SQLite migration is additive. It creates `resume_injection_events` and does 
 | OpenClaw | `before_prompt_build` prepend context after Mnemuron server accepts `injected` | matching `agent_end` |
 | Hermes | `pre_llm_call` context after Mnemuron server accepts `injected` | matching `on_session_end` |
 
+OpenClaw and Hermes require one confirmed insertion or duplicate and an unambiguous matching attempt in the returned history. The event ID, phase timestamp, preview version, session, turn, workstream and method must match. An initial handoff requires an in-flight attempt. A terminal attempt cannot authorize another handoff. A mismatched acknowledgement leaves the immutable envelope in `blocked_reconciliation` across restarts. Older gateways must preserve the full evidence fields.
+
 Terminal evidence is written to a private local injection-event outbox if Mnemuron server is unavailable. On restart, an unacknowledged in-flight attempt is reported as `failed`, the local Packet receives a fresh attempt ID, and retry remains possible.
 
 ## Failure boundary

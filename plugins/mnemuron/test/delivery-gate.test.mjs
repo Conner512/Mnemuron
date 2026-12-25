@@ -155,13 +155,29 @@ function packet() {
 }
 
 function centralDeliveryResponse(receiptId, {
-  status = "in_flight",
-  ackComplete = false,
+  status,
+  ackComplete,
   inserted = 1,
   duplicate = 0,
   centralReceiptId = receiptId,
 } = {}) {
   const history=receiptPayloads.get(receiptId)||{},p=history.latest||{};
+  status ??= p.phase === "acknowledged" ? "acknowledged" : p.phase === "failed" ? "failed" : "in_flight";
+  ackComplete ??= status === "acknowledged";
+  const receipt = {
+    receipt_id: centralReceiptId,
+    session_id: p.session_id,
+    turn_id: p.turn_id,
+    workstream_id: p.workstream_id,
+    delivery_method: p.delivery_method,
+    receipt_event_ids: ["delivered", "acknowledged", "failed"]
+      .flatMap(phase => history[phase] ? [history[phase].receipt_event_id] : []),
+    delivered_at: history.delivered?.occurred_at,
+    acknowledged_at: history.acknowledged?.occurred_at,
+    failed_at: history.failed?.occurred_at,
+    status,
+    ack_complete: ackComplete,
+  };
   return {
     inserted,
     duplicate,
@@ -171,10 +187,8 @@ function centralDeliveryResponse(receiptId, {
       preview_version: 1,
       status,
       ack_complete: ackComplete,
-      latest_receipt: { receipt_id: centralReceiptId },
-      receipts:[{receipt_id:centralReceiptId,session_id:p.session_id,turn_id:p.turn_id,workstream_id:p.workstream_id,
-        receipt_event_ids:['delivered','acknowledged','failed'].flatMap(phase=>history[phase]?[history[phase].receipt_event_id]:[]),
-        delivered_at:history.delivered?.occurred_at,acknowledged_at:history.acknowledged?.occurred_at,failed_at:history.failed?.occurred_at,ack_complete:ackComplete}],
+      latest_receipt: { ...receipt },
+      receipts: [receipt],
     },
   };
 }
@@ -187,6 +201,7 @@ test("Resume Task Scope activates only after central server accepts the exact De
   const server = http.createServer(async (request, response) => {
     response.setHeader("content-type", "application/json");
     if (request.method === "POST" && request.url.includes("/delivery-receipts")) {
+      await readRequestJson(request);
       response.statusCode = rejectDelivery ? 503 : 200;
       response.end(JSON.stringify(rejectDelivery
         ? { error: "receipt unavailable" }
@@ -431,6 +446,18 @@ test("status includes Delivery Receipt outbox in adapter synchronization state",
 
 test("terminal or mismatched central 2xx Delivery Receipt states fail closed", async (t) => {
   for (const scenario of [
+    ...[
+      ["wrong event ID", reply => { reply.receipt_event_id = "another"; }],
+      ["different latest destination", reply => { reply.delivery.latest_receipt.session_id = "another"; }],
+      ["contradictory terminal attempt", reply => { reply.delivery.receipts[0].status = "failed"; }],
+      ["wrong session", reply => { reply.delivery.receipts[0].session_id = "another"; }],
+      ["wrong workstream", reply => { reply.delivery.receipts[0].workstream_id = "another"; }],
+      ["wrong method", reply => { reply.delivery.receipts[0].delivery_method = "another"; }],
+      ["wrong declaration time", reply => { reply.delivery.receipts[0].delivered_at = "another"; }],
+      ["missing history", reply => { delete reply.delivery.receipts; }],
+      ["contradictory counts", reply => { reply.inserted = 1; }, "receipt_write_not_confirmed"],
+    ].map(([name, mutate, expectedReason = "receipt_evidence_mismatch"]) =>
+      ({ name, mutate, status: "in_flight", ackComplete: false, expectedReason })),
     {
       name: "already acknowledged",
       status: "acknowledged",
@@ -455,18 +482,21 @@ test("terminal or mismatched central 2xx Delivery Receipt states fail closed", a
       const dataDir = mkdtempSync(path.join(os.tmpdir(), "mnemuron-delivery-reconcile-"));
       let expectedReceiptId = null;
       let receiptPosts = 0;
-      const server = http.createServer((request, response) => {
+      const server = http.createServer(async (request, response) => {
         response.setHeader("content-type", "application/json");
         if (request.method === "POST" && request.url.includes("/delivery-receipts")) {
+          await readRequestJson(request);
           receiptPosts += 1;
           response.statusCode = 200;
-          response.end(JSON.stringify(centralDeliveryResponse(expectedReceiptId, {
+          const reply = centralDeliveryResponse(expectedReceiptId, {
             status: scenario.status,
             ackComplete: scenario.ackComplete,
             inserted: 0,
             duplicate: 1,
             centralReceiptId: scenario.centralReceiptId || expectedReceiptId,
-          })));
+          });
+          scenario.mutate?.(reply);
+          response.end(JSON.stringify(reply));
           return;
         }
         response.statusCode = 404;
@@ -602,9 +632,10 @@ test("concurrent cross-process take calls post and return one Resume Packet only
   let expectedReceiptId = null;
   let firstClient;
   let secondClient;
-  const server = http.createServer((request, response) => {
+  const server = http.createServer(async (request, response) => {
     response.setHeader("content-type", "application/json");
     if (request.method === "POST" && request.url.includes("/delivery-receipts")) {
+      await readRequestJson(request);
       receiptPosts += 1;
       setTimeout(() => {
         response.statusCode = 200;
@@ -683,9 +714,10 @@ test("a stale cross-process delivery lock is recovered without releasing its suc
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "mnemuron-delivery-stale-lock-"));
   let receiptPosts = 0;
   let expectedReceiptId = null;
-  const server = http.createServer((request, response) => {
+  const server = http.createServer(async (request, response) => {
     response.setHeader("content-type", "application/json");
     if (request.method === "POST" && request.url.includes("/delivery-receipts")) {
+      await readRequestJson(request);
       receiptPosts += 1;
       response.statusCode = 200;
       response.end(JSON.stringify(centralDeliveryResponse(expectedReceiptId, {
@@ -743,6 +775,7 @@ test("SessionStart recovery defers while a live take owns the Session delivery l
   const server = http.createServer(async (request, response) => {
     response.setHeader("content-type", "application/json");
     if (request.method === "POST" && request.url.includes("/delivery-receipts")) {
+      await readRequestJson(request);
       receiptPosts += 1;
       receiptStartedResolve();
       await releaseReceipt;
@@ -895,9 +928,10 @@ test("compact SessionStart preserves an in-flight delivery for the matching Stop
 test("a current lock owned by a dead process is recovered immediately", async () => {
   const dataDir = mkdtempSync(path.join(os.tmpdir(), "mnemuron-delivery-dead-lock-"));
   let expectedReceiptId = null;
-  const server = http.createServer((request, response) => {
+  const server = http.createServer(async (request, response) => {
     response.setHeader("content-type", "application/json");
     if (request.method === "POST" && request.url.includes("/delivery-receipts")) {
+      await readRequestJson(request);
       response.statusCode = 200;
       response.end(JSON.stringify(centralDeliveryResponse(expectedReceiptId)));
       return;

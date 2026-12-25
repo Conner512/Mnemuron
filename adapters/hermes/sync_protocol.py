@@ -196,25 +196,58 @@ def queue_items(directory, kind):
         items.append(item)
     return sorted(items, key=lambda item: (item["time"], item.get('phase') in ("acknowledged", "failed"), str(item["file"])))
 
+def _nonempty(value):
+    return isinstance(value, str) and bool(value)
+
+
+def _matches_injection(resume_id, payload, result):
+    delivery = result.get("delivery")
+    if not isinstance(delivery, dict) or not _nonempty(resume_id) or delivery.get("resume_id") != resume_id:
+        return False
+    version = payload.get("preview_version")
+    phase = payload.get("phase")
+    if (type(version) is not int or version < 1 or type(delivery.get("preview_version")) not in (int, float)
+            or delivery["preview_version"] != version or phase not in ("injected", "failed", "acknowledged")):
+        return False
+    keys = ("attempt_id", "session_id", "turn_id", "workstream_id", "injection_method")
+    if not all(_nonempty(payload.get(key)) for key in (*keys, "event_id", "occurred_at")):
+        return False
+    records = delivery.get("attempts")
+    if not isinstance(records, list):
+        return False
+    matches = [row for row in records if isinstance(row, dict) and row.get("attempt_id") == payload["attempt_id"]]
+    if len(matches) != 1:
+        return False
+    attempt = matches[0]
+    ids = attempt.get("event_ids")
+    if (not isinstance(ids, list) or not all(map(_nonempty, ids)) or len(set(ids)) != len(ids)
+            or payload["event_id"] not in ids or result.get("event_id") != payload["event_id"]
+            or attempt.get(phase + "_at") != payload["occurred_at"]
+            or any(attempt.get(key) != payload.get(key) for key in keys)):
+        return False
+    if phase == "injected":
+        return (len(ids) == 1 and attempt.get("status") == "in_flight" and attempt.get("ack_complete") is False
+                and not attempt.get("failed_at") and not attempt.get("acknowledged_at"))
+    return phase != "acknowledged" or attempt.get("ack_complete") is True
+
+
 def validate_acceptance(kind, item, result):
-    payload = item["payload"]
-    if kind == "event":
-        event_id = payload.get("event", {}).get("event_id")
-        if isinstance(result, dict) and isinstance(event_id, str) and event_id and result.get("status") == "accepted":
-            counts = (result.get("inserted"), result.get("duplicate"))
-            if (type(result.get("received")) in (int, float) and result["received"] == 1
-                and all(type(n) in (int, float) and n in (0, 1) for n in counts) and sum(counts) == 1
-                and isinstance(result.get("accepted_event_ids"), list) and result["accepted_event_ids"] == [event_id]): return
-    else:
-        delivery = result.get("delivery", {})
-        attempt = next((x for x in delivery.get("attempts", []) if x.get("attempt_id") == payload.get("attempt_id")), {})
-        field = {"injected": "injected_at", "acknowledged": "acknowledged_at", "failed": "failed_at"}.get(payload.get("phase"))
-        if (result.get("event_id") == payload.get("event_id") and result.get("inserted", -2) + result.get("duplicate", -2) == 1
-            and delivery.get("resume_id") == item.get("resume_id") and delivery.get("preview_version") == payload.get("preview_version")
-            and all(attempt.get(key) == payload.get(key) for key in ("session_id", "turn_id", "workstream_id"))
-            and attempt.get(field) == payload.get("occurred_at") and payload.get("event_id") in attempt.get("event_ids", [])
-            and (payload.get("phase") != "acknowledged" or attempt.get("ack_complete") is True)): return
+    payload = item.get("payload")
+    if not isinstance(result, dict) or not isinstance(payload, dict):
+        raise failure("RECEIPT_MISMATCH")
+    counts = (result.get("inserted"), result.get("duplicate"))
+    if not all(type(n) in (int, float) and n in (0, 1) for n in counts) or sum(counts) != 1:
+        raise failure("RECEIPT_MISMATCH")
+    if kind == "event" and isinstance(payload.get("event"), dict):
+        event_id = payload["event"].get("event_id")
+        if (_nonempty(event_id) and result.get("status") == "accepted"
+                and type(result.get("received")) in (int, float) and result["received"] == 1
+                and result.get("accepted_event_ids") == [event_id]):
+            return
+    if kind == "injection" and _matches_injection(item.get("resume_id"), payload, result):
+        return
     raise failure("RECEIPT_MISMATCH")
+
 
 def flush_queue(items, *, root, credential, send, predecessors=(), now=lambda: time.time() * 1000, rng=random.random, max_elapsed_ms=15000):
     # flock is process-owned, released by the kernel on death, and never stolen by mtime.
@@ -249,6 +282,11 @@ def flush_queue(items, *, root, credential, send, predecessors=(), now=lambda: t
                     or (state.get('last_error_code') and not re.fullmatch(r'[A-Z0-9_]{1,64}',str(state['last_error_code'])))
                     or state.get('state') not in ('pending','retry_wait','paused_auth','quarantined','blocked_protocol','blocked_reconciliation','blocked_gap')): raise ValueError()
                 if state.get('next_retry_at'): datetime.fromisoformat(state['next_retry_at'].replace('Z', '+00:00'))
+                # A later-discovered predecessor must not erase the original terminal error.
+                if (state["state"] in ("quarantined", "blocked_protocol", "blocked_reconciliation")
+                        or (state["state"] == "paused_auth" and state.get("credential_fingerprint") == credential)):
+                    result["blocked"] += 1
+                    continue
                 if any(other['lane'] == item['lane'] and other['time'] < item['time'] and other['file'].exists() for other in predecessors):
                     atomic(sidecar, {**state, 'state':'blocked_gap', 'last_error_code':'PENDING_PREDECESSOR'})
                     result['blocked'] += 1
@@ -259,9 +297,6 @@ def flush_queue(items, *, root, credential, send, predecessors=(), now=lambda: t
                     continue
             except (ValueError, AttributeError):
                 atomic(marker, {"file": str(item["file"]), "state": "blocked_protocol"})
-                result["blocked"] += 1
-                continue
-            if state["state"] in ("quarantined", "blocked_protocol", "blocked_reconciliation") or (state["state"] == "paused_auth" and state.get("credential_fingerprint") == credential):
                 result["blocked"] += 1
                 continue
             try:

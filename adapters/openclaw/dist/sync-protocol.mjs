@@ -37,29 +37,74 @@ export function retryState(error, previous={}, {now=Date.now(), random=Math.rand
   }
   return result;
 }
-export function validateAcceptance(kind, item, result) {
-  const payload=item.payload;
-  if(kind==='event') {
-    const id=payload?.event?.event_id;
-    if(typeof id==='string' && id.length>0 && result?.status==='accepted' && result.received===1
-      && [result.inserted,result.duplicate].every(n=>Number.isInteger(n) && n>=0 && n<=1) && result.inserted+result.duplicate===1
-      && Array.isArray(result.accepted_event_ids) && result.accepted_event_ids.length===1 && result.accepted_event_ids[0]===id) return;
-  } else {
-    const receipt=kind==='receipt', delivery=result?.delivery;
-    const eventKey=receipt?'receipt_event_id':'event_id', attemptKey=receipt?'receipt_id':'attempt_id';
-    const records=receipt?delivery?.receipts:delivery?.attempts;
-    const attempt=records?.find(record=>record[attemptKey]===payload?.[attemptKey]);
-    const ids=receipt?attempt?.receipt_event_ids:attempt?.event_ids;
-    const phaseField=payload?.phase==='acknowledged'?'acknowledged_at':payload?.phase==='failed'?'failed_at':receipt?'delivered_at':'injected_at';
-    if(result?.[eventKey]===payload?.[eventKey] && result.inserted+result.duplicate===1
-      && delivery?.resume_id===item.resume_id && delivery?.preview_version===payload.preview_version
-      && attempt?.session_id===payload.session_id && attempt?.workstream_id===payload.workstream_id
-      && (payload.phase==='delivered' || attempt?.turn_id===payload.turn_id)
-      && attempt?.[phaseField]===payload.occurred_at && ids?.includes(payload[eventKey])
-      && (payload.phase!=='acknowledged' || attempt.ack_complete===true)) return;
+const nonempty = value => typeof value === 'string' && value.length > 0;
+const oneWrite = result => (result?.inserted === 1 && result.duplicate === 0)
+  || (result?.inserted === 0 && result.duplicate === 1);
+
+// The Core returns the history of all phases for an attempt. A matching latest ID
+// alone cannot prove which immutable event, destination or phase it accepted.
+function handoffMismatch(kind, resumeId, payload, result) {
+  const receipt = kind === 'receipt';
+  const eventKey = receipt ? 'receipt_event_id' : 'event_id';
+  const attemptKey = receipt ? 'receipt_id' : 'attempt_id';
+  const methodKey = receipt ? 'delivery_method' : 'injection_method';
+  const delivery = result.delivery;
+  if (!nonempty(resumeId) || delivery?.resume_id !== resumeId
+      || !Number.isInteger(payload?.preview_version) || payload.preview_version < 1
+      || delivery.preview_version !== payload.preview_version) return 'resume_identity_mismatch';
+
+  const phase = payload.phase;
+  const firstPhase = receipt ? 'delivered' : 'injected';
+  if (!['acknowledged', 'failed', firstPhase].includes(phase)
+      || ![payload[eventKey], payload[attemptKey], payload[methodKey], payload.session_id, payload.workstream_id, payload.occurred_at].every(nonempty)
+      || result[eventKey] !== payload[eventKey]) return 'receipt_evidence_mismatch';
+  if ((!receipt || phase === 'acknowledged') && !nonempty(payload.turn_id)) return 'receipt_evidence_mismatch';
+  if (phase === 'delivered') {
+    if (delivery.latest_receipt?.receipt_id !== payload.receipt_id) return 'receipt_identity_mismatch';
+    if (delivery.status !== 'in_flight' || delivery.ack_complete !== false) return 'central_delivery_state_not_deliverable';
   }
-  throw protocolError('RECEIPT_MISMATCH');
+
+  const records = receipt ? delivery.receipts : delivery.attempts;
+  const matches = Array.isArray(records) ? records.filter(row => row?.[attemptKey] === payload[attemptKey]) : [];
+  if (matches.length !== 1) return 'receipt_evidence_mismatch';
+  const matchesPhase = row => {
+    const ids = receipt ? row.receipt_event_ids : row.event_ids;
+    if (!Array.isArray(ids) || !ids.every(nonempty) || new Set(ids).size !== ids.length
+        || !ids.includes(payload[eventKey]) || row[phase + '_at'] !== payload.occurred_at
+        || row.session_id !== payload.session_id || row.workstream_id !== payload.workstream_id
+        || row[methodKey] !== payload[methodKey] || (row.turn_id ?? null) !== (payload.turn_id ?? null)) return false;
+    if (phase === firstPhase) {
+      return ids.length === 1 && row.status === 'in_flight' && row.ack_complete === false
+        && !row.failed_at && !row.acknowledged_at;
+    }
+    return phase !== 'acknowledged' || row.ack_complete === true;
+  };
+  if (phase === 'delivered' && (payload.turn_id != null || !matchesPhase(delivery.latest_receipt))) return 'receipt_evidence_mismatch';
+  return matchesPhase(matches[0]) ? null : 'receipt_evidence_mismatch';
 }
+
+export function validateAcceptance(kind, item, result) {
+  const payload = item.payload;
+  if (kind === 'event') {
+    const id = payload?.event?.event_id;
+    if (oneWrite(result) && nonempty(id) && result.status === 'accepted' && result.received === 1
+        && Array.isArray(result.accepted_event_ids) && result.accepted_event_ids.length === 1
+        && result.accepted_event_ids[0] === id) return;
+    throw protocolError('RECEIPT_MISMATCH');
+  }
+  const reason = oneWrite(result) && (kind === 'receipt' || kind === 'injection')
+    ? handoffMismatch(kind, item.resume_id, payload, result)
+    : 'receipt_write_not_confirmed';
+  if (!reason) return;
+  const error = protocolError('RECEIPT_MISMATCH');
+  // Only a synchronous MCP declaration needs the central state for its reconciliation result.
+  if (kind === 'receipt' && payload?.phase === 'delivered') {
+    error.reconciliationReason = reason;
+    error.responseData = result;
+  }
+  throw error;
+}
+
 export function atomicState(file, value) {
   const temporary=`${file}.${process.pid}.${randomUUID()}.tmp`;
   const fd=openSync(temporary,'wx',0o600);
