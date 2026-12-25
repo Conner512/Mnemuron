@@ -1,3 +1,5 @@
+import {LatestRead} from './session-state.mjs';
+import {graphScopeParams} from './graph-neighborhood.mjs';
 import {translate as t} from './appearance.mjs';
 import {kindGroup,KIND_OF_GROUP} from './visuals.mjs';
 
@@ -132,7 +134,8 @@ export function mapCard(features){
 export function mountMemoryMap({api,root,data,isActive,openMemory}){
  const card=root.querySelector('[data-memory-map]'),canvas=card?.querySelector('[data-map-canvas]');
  if(!canvas)return null;
- let graph=renderedGraph(data.features?.attention?.graph||unavailableGraph()),wanted=scopeOf(graph),selected=new Set(),lastNodeKey=null,memoryOffset=0,nodeOffset=0,sequence=0,disposed=false,loading=false,error=graph.unavailable===true,map,lastPanelHtml=null,lastDirectoryHtml=null,filterTab='settings';
+ let graph=renderedGraph(data.features?.attention?.graph||unavailableGraph()),wanted=scopeOf(graph),selected=new Set(),lastNodeKey=null,memoryOffset=0,nodeOffset=0,disposed=false,loading=false,error=graph.unavailable===true,map,lastPanelHtml=null,lastDirectoryHtml=null,filterTab='settings';
+ const reads=new LatestRead();
  const panel=card.querySelector('[data-map-panel]'),status=card.querySelector('[data-map-status]'),nodeList=card.querySelector('[data-map-nodes]'),filters=card.querySelector('[data-map-filters]'),filterToggle=card.querySelector('[data-map-filter-toggle]');
  const alive=()=>!disposed&&card.isConnected&&isActive();
  const select=keys=>{selected=new Set(keys);memoryOffset=0;show();};
@@ -189,15 +192,16 @@ export function mountMemoryMap({api,root,data,isActive,openMemory}){
  }
  map=memoryMap(canvas,graph,{onSelectionChange:select,onMemory:openMemory,tip:card.querySelector('[data-map-tip]'),top:30,insets:()=>({top:30,bottom:50}),panelWidth:316,onLayout:()=>{if(map){selected=new Set(map.selectedKeys);repaintNodes();show();}}});
  async function request(){
-  const mine=++sequence,requested={...wanted,kinds:[...wanted.kinds]};loading=true;error=false;nodeOffset=0;map.clearSelection();paint();
+  const signal=reads.begin(),requested=wanted;loading=true;error=false;nodeOffset=0;map.clearSelection();paint();
   try{
-   const params={graph_days:requested.days,...(!requested.kinds.length||requested.kinds.length===MAP_KINDS.length?{}:{graph_kinds:requested.kinds.join(',')})};
-   const result=await api('attention',params);if(mine!==sequence||!alive())return;
+   // No type selected still needs the per-kind counts to restore hidden types.
+   const params=graphScopeParams({...requested,kinds:requested.kinds.length?requested.kinds:MAP_KINDS});
+   const result=await api('attention',params,signal);if(signal.aborted||!alive())return;
    if(!result.graph||!Array.isArray(result.graph.memories)||!result.graph.scope)throw new Error('MAP_INVALID_REPLY');
    const matchingKinds=Object.entries(kindCounts(result.graph)).filter(([,count])=>count>0).map(([kind])=>kind);
    graph=requested.kinds.length?{...result.graph,hidden_all:matchingKinds.length>0&&!matchingKinds.some(kind=>requested.kinds.includes(kind))}:{...result.graph,memories:[],returned:0,filtered_total:0,truncated:false,truncation_reason:null,hidden_all:true,scope:{...result.graph.scope,kinds:[]}};
    wanted=scopeOf(graph);loading=false;error=false;saveDays(wanted.days);map.setGraph(graph);paint();
-  }catch{if(mine!==sequence||!alive())return;loading=false;error=true;paint();}
+  }catch{if(signal.aborted||!alive())return;loading=false;error=true;paint();}
  }
  const click=event=>{
   if(event.target.closest('[data-map-filter-toggle]')){setFilters(filters.hidden,{focus:event.detail===0});return;}
@@ -231,7 +235,7 @@ export function mountMemoryMap({api,root,data,isActive,openMemory}){
  const appearance=()=>{if(!alive())return;map.setGraph(graph,{selectedKeys:selected});paint();};
  card.addEventListener('click',click);card.addEventListener('change',change);document.addEventListener('keydown',keydown);document.addEventListener('pointerdown',outside);document.addEventListener('focusin',outside);document.addEventListener('appearancechange',appearance);
  paint();const preferred=savedDays();if(preferred!==null&&preferred!==wanted.days){wanted={...wanted,days:preferred};void request();}
- return {replay:items=>map.replay(items),dispose(){disposed=true;sequence++;map.dispose();card.removeEventListener('click',click);card.removeEventListener('change',change);document.removeEventListener('keydown',keydown);document.removeEventListener('pointerdown',outside);document.removeEventListener('focusin',outside);document.removeEventListener('appearancechange',appearance);panel.replaceChildren();panel.hidden=true;}};
+ return {replay:items=>map.replay(items),dispose(){disposed=true;reads.cancel();map.dispose();card.removeEventListener('click',click);card.removeEventListener('change',change);document.removeEventListener('keydown',keydown);document.removeEventListener('pointerdown',outside);document.removeEventListener('focusin',outside);document.removeEventListener('appearancechange',appearance);panel.replaceChildren();panel.hidden=true;}};
 }
 
 // Canvas renderer follows below. Selection is keyed independently from the viewport's anchor count.

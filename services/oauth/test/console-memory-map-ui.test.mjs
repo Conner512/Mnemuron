@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 globalThis.document??={body:{dataset:{}},documentElement:{dataset:{},lang:'zh-CN'},querySelectorAll:()=>[],addEventListener(){},removeEventListener(){}};
 const {mapAnchors,overviewStatus}=await import('../../../web/console/actions.mjs');
-const {memoryMap,anchorPanel,selectedMemories,selectionPanel,nodePage,mapCard}=await import('../../../web/console/memory-map.mjs');
+const {memoryMap,mountMemoryMap,anchorPanel,selectedMemories,selectionPanel,nodePage,mapCard}=await import('../../../web/console/memory-map.mjs');
 const memories=(count,traits)=>Array.from({length:count},(_,i)=>({id:`synthetic-map-${i}`,kind:'fact',day:'2026-10-30',...traits(i)}));
 
 test('MAP-01: aggregation keeps every returned memory reachable, including untagged and rare keywords',()=>{
@@ -132,4 +132,36 @@ test('MAP-12: filter dialog contains tabs and bounded nodes inside the board, wi
  assert.doesNotMatch(html,/data-map-search|data-map-query|data-map-neighborhood|data-map-explore|data-map-project|<details/);
  const plan=mapAnchors(graph),index=plan.anchors.findIndex(anchor=>anchor.kind==='concept');
  assert.doesNotMatch(anchorPanel(graph,plan,index),/data-map-explore/,'memory details cannot bring back the removed explorer');
+});
+
+test('MAP-13: refresh keeps the applied graph scope and a late reply cannot replace a newer graph',async t=>{
+ const dom=canvasFixture(t),handlers=new Map(),nodes=new Map([['[data-map-canvas]',dom.canvas]]),pending=[];
+ const card={
+  isConnected:true,dataset:{},querySelectorAll:()=>[],contains:()=>false,setAttribute(){},
+  addEventListener:(key,fn)=>handlers.set(key,fn),removeEventListener:key=>handlers.delete(key),
+  querySelector(selector){
+   if(!nodes.has(selector))nodes.set(selector,{...this,hidden:true,classList:{toggle(){}},replaceChildren(){}});
+   return nodes.get(selector);
+  },
+ };
+ const scope={days:30,kinds:['fact'],query:'Synthetic query',project_id:'synthetic-project',task_id:'synthetic-task'};
+ const graph={scope,memories:memories(2,()=>({concepts:['shared']}))};
+ const api=(view,params,signal)=>new Promise(resolve=>pending.push({view,params,signal,resolve}));
+ const mounted=mountMemoryMap({api,root:{querySelector:()=>card},data:{features:{attention:{graph}}},isActive:()=>true});
+ t.after(()=>mounted.dispose());
+ const selectDay=day=>handlers.get('click')({target:{closest:key=>key==='[data-map-days]'?{dataset:{mapDays:String(day)}}:null}});
+ selectDay(7);selectDay(90);
+ assert.equal(pending[0].signal.aborted,true);
+ assert.equal(pending[1].view,'attention');
+ assert.deepEqual(pending[1].params,{graph_days:90,graph_kinds:'fact',graph_query:scope.query,graph_project_id:scope.project_id,graph_task_id:scope.task_id});
+ const answer=async(index,days)=>{
+  pending[index].resolve({graph:{...graph,scope:{...scope,days}}});
+  await new Promise(resolve=>setImmediate(resolve));
+ };
+ await answer(1,90);await answer(0,7);
+ assert.match(card.querySelector('[data-map-scope]').title,/90/);
+ selectDay(30);mounted.dispose();
+ assert.equal(pending[2].signal.aborted,true);
+ await answer(2,30);
+ assert.match(card.querySelector('[data-map-scope]').title,/90/);
 });

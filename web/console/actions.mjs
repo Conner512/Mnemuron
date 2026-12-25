@@ -1,3 +1,4 @@
+import {selectedRevisions} from './session-state.mjs';
 import {collectAuditExport} from './audit.mjs';
 import {translate as t,syncAppearance} from './appearance.mjs';
 import {connectionsView} from './connections.mjs';
@@ -534,7 +535,7 @@ function listChanges(fd,lists,fields){
   }
   return {...(Object.keys(add).length?{add}:{}),...(Object.keys(remove).length?{remove}:{})};
 }
-export function mountActions({api,mutate,getData,getCaps,getFacets=()=>null,getSelection=()=>({memory_ids:[]}),reload,isActive}) {
+export function mountActions({api,mutate,getData,getCaps,getSelection=()=>[],reload,isActive}) {
   // Every page of one field, all at one revision; a revision change mid-read means the record changed.
   async function listValues(kind,id,field,current){const items=[];let offset=0,revision;
     for(let pages=0;offset!==null;pages++){if(pages>20)throw new Error('DETAIL_SIZE_LIMIT');
@@ -733,7 +734,8 @@ const pre=document.createElement('pre');pre.className='operation-result';const {
       let fields='',data=getData();
       if(ownerActions.includes(action)){
         modal.querySelector('h2').textContent={'features.save':{retrieval:'默认检索模式',read_policy:'ChatGPT 读取策略'}[intent.section]||'功能开关','schedule.save':'新记录自动规则','processing.preview':'预览有限批次','processing.start':'确认并开始处理','processing.resume':'确认恢复处理','processing.pause':'暂停处理','processing.cancel':'取消批次','processing.delete':'删除运行记录','processing.clear':'清空运行记录'}[action];
-        const o=(await api('system-health')).owner;if(!o)throw new Error('OWNER_REQUIRED');intent.owner=o;intent.revision=o.revision;
+        const o=(await api('system-health')).owner;if(seq!==sequence||!modal.open||!isActive())return;
+        if(!o)throw new Error('OWNER_REQUIRED');intent.owner=o;intent.revision=o.revision;
         // One form per section; the other settings are sent back unchanged (see payload).
         if(action==='features.save'&&intent.section==='retrieval')fields=`<p>控制台、ChatGPT 和其他助手在没有指定检索方式时使用的模式。</p><label>默认检索模式<select name="retrieval_mode">${Object.entries(RETRIEVAL_MODES).map(([k,v])=>`<option value="${k}" ${k===o.preferences.retrieval_mode?'selected':''}>${esc(v)}</option>`).join('')}</select></label>`+reauth();
         else if(action==='features.save'&&intent.section==='read_policy')fields=`<p>不扩大现有连接权限，生命周期边界始终保留。</p><label>ChatGPT 读取策略<select name="read_policy">${o.read_policy_options.map(x=>`<option value="${esc(x.value)}" ${x.value===o.preferences.read_policy?'selected':''}>${esc({chatgpt_per_memory_v1:'逐条授权',active_uniform_v1:'全部活动记忆'}[x.value]||x.value)}（当前可读 ${esc(x.active_readable)} 条）</option>`).join('')}</select></label>`+reauth();
@@ -750,11 +752,12 @@ const pre=document.createElement('pre');pre.className='operation-result';const {
         else if(action==='processing.preview'){const kind=['summary','traits','vector'].includes(intent.kind)?intent.kind:'summary',selected=intent.selected,rebuild=kind==='vector'&&!selected;
           const limits={summary:[100,100],traits:[2000,300],vector:[5000,6000]}[kind];let run;
           let items;
-          if(selected){const ids=intent.id?[intent.id]:intent.picked.memory_ids;if(!ids?.length||ids.length>50)throw new Error('BATCH_SELECTION_REQUIRED');
-            items=intent.id&&intent.selectedRevision?[{memory_id:intent.id,revision:intent.selectedRevision}]
-              :(await Promise.all(ids.map(memory_id=>api('memory-meta',{memory_id})))).map(m=>({memory_id:m.memory_id,revision:m.revision}));
-            if(seq!==sequence||!isActive())return;
-            limits[0]=items.length;limits[1]=Math.max(10,items.length*(kind==='vector'?8:4));}
+          if(selected){
+            const rows=intent.id?[{memory_id:intent.id,revision:intent.selectedRevision}]:intent.picked;
+            items=await selectedRevisions(rows,api);
+            if(seq!==sequence||!modal.open||!isActive())return;
+            limits[0]=items.length;limits[1]=Math.max(10,items.length*(kind==='vector'?8:4));
+          }
           // A batch can only start with the master switch and its own switch on: say which one is off before freezing anything.
           const off=[...(!o.flags.processing?['processing']:[]),...(!o.flags[kind==='vector'?'vector_build':kind]?[kind==='vector'?'vector_build':kind]:[])];
           if(!off.length){try{run=await mutate('processing.preview',{kind,limit:limits[0],budget:limits[1],...(selected?{items}:{})},crypto.randomUUID());}
@@ -786,12 +789,11 @@ const pre=document.createElement('pre');pre.className='operation-result';const {
       }
       else if(action.startsWith('memory.batch_')){
         // The same selection the toolbar counts (kept across pages), not only this page's checked boxes.
-        const picked=getSelection(),ids=picked.memory_ids?.length?picked.memory_ids:[...document.querySelectorAll('[data-batch-memory]:checked')].map(n=>n.dataset.batchMemory);if(!ids.length||ids.length>50)throw new Error('BATCH_SELECTION_REQUIRED');
-        const metas=await Promise.all(ids.map(memory_id=>api('memory-meta',{memory_id})));if(seq!==sequence||!isActive())return;
-        intent.items=metas.map(m=>({memory_id:m.memory_id,revision:m.revision}));
-        // Show what is being changed, not only identifiers: the visible rows carry each memory's text.
-        const shown=new Map((data.results||[]).map(r=>[r.memory_id,r.content]));intent.snippets=Object.fromEntries(metas.map(m=>[m.memory_id,[...String(picked.snippets?.[m.memory_id]||shown.get(m.memory_id)||'')].slice(0,120).join('')]));
-        fields=`<p><strong>${metas.length}</strong> ${l('batchRetractCount')}</p><ol class="batch-confirm-list">${metas.map(m=>`<li>${esc(intent.snippets[m.memory_id]||m.memory_id)} <small>${l('revisions')} ${m.revision}</small></li>`).join('')}</ol>`+
+        const picked=getSelection(),items=await selectedRevisions(picked,api);
+        if(seq!==sequence||!modal.open||!isActive())return;
+        intent.items=items;
+        intent.snippets=Object.fromEntries(picked.map(row=>[row.memory_id,[...String(row.snippet||'')].slice(0,120).join('')]));
+        fields=`<p><strong>${items.length}</strong> ${l('batchRetractCount')}</p><ol class="batch-confirm-list">${items.map(m=>`<li>${esc(intent.snippets[m.memory_id]||m.memory_id)} <small>${l('revisions')} ${m.revision}</small></li>`).join('')}</ol>`+
           field('reason','reason',{required:false})+`<p>${l('retractNote')}</p>`;
       }
       else if(action==='projects.update'){
@@ -827,7 +829,9 @@ const pre=document.createElement('pre');pre.className='operation-result';const {
       else if(action==='tunnel.token')fields=`<label>${l('tunnelToken')}<textarea name="token" rows="4" maxlength="4096" required autocomplete="off" spellcheck="false"></textarea></label><p class="policy-box">${l('tunnelTokenNote')}</p>`+reauth(true);
       else if(action==='tunnel.reapply')fields=`<p>${l('tunnelReapplyNote')}</p>`+reauth(true);
       else if(action.startsWith('memory.')){
-        const meta=await api('memory',{memory_id:intent.id,metadata:'true'});if(seq!==sequence||!isActive())return;intent.meta=meta;
+        const meta=await api('memory',{memory_id:intent.id,metadata:'true'});if(seq!==sequence||!modal.open||!isActive())return;
+        if(meta.memory_id!==intent.id||intent.selectedRevision!==null&&intent.selectedRevision!==meta.revision)throw new Error('MEMORY_VERSION_CHANGED');
+        intent.meta=meta;
         if(action==='memory.correct'){
           const page=await api('memory',{memory_id:intent.id,content_limit:4096,revision:meta.revision});if(seq!==sequence||!isActive())return;
           if(!page.content_complete)throw new Error('EDIT_REQUIRES_COMPLETE_RECORD');fields=area('content','content',page.memory.content)+field('reason','reason',{required:false})+field('topic','topic',{value:meta.topic||'',required:false,max:120})+traitFields(meta);

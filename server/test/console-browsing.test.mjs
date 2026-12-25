@@ -22,10 +22,12 @@ test('BROWSE-02: type and lifecycle filters apply before paging for lists and le
  const other=f.store.saveMemory(f.a.auth,{scope:'user',content:'Synthetic filter marker unmarked'}).memory;
  for(const query of ['', 'filter marker']){
   const result=await f.get('memories',{kind:'workflow',query});assert.equal(result.status,200);assert.deepEqual(result.body.results.map(m=>m.memory_id),[own.memory_id]);
+  assert.equal(result.body.results[0].revision,1);
   const unmarked=await f.get('memories',{kind:'none',query});assert.deepEqual(unmarked.body.results.map(m=>m.memory_id),[other.memory_id]);
  }
  f.store.retractMemory(f.a.auth,own.memory_id);
  const retracted=await f.get('memories',{status:'retracted',kind:'workflow',query:'filter marker'});assert.equal(retracted.status,200);assert.deepEqual(retracted.body.results.map(m=>m.memory_id),[own.memory_id]);
+ assert.equal(retracted.body.results[0].revision,2);
  const active=await f.get('memories',{status:'active'});assert.deepEqual(active.body.results.map(m=>m.memory_id),[other.memory_id]);
  for(const params of [{status:'anything'},{kind:'../private'},{category:'technical'},{limit:0},{offset:-1},{query:'marker',offset:'NaN'},{user_id:f.other.auth.user_id}])assert.equal((await f.get('memories',params)).status,400);
 });

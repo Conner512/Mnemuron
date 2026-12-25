@@ -3,8 +3,8 @@ import {mountAuditDates,auditDateRange} from './audit.mjs';
 // Views are pure (visuals.mjs); operations and connections keep their own modules.
 import {actionButton,actionPage,mountActions,mountFeatureReads,canAct,overviewStatus,mountOverview,configHistoryCard} from './actions.mjs';
 import {translate as t,syncAppearance} from './appearance.mjs';
-import {projectProfileView,SELECTION_LIMIT,overviewView,libraryView,summariesView,auditView,memoryDetailView,versionChainView,revisionDifference,summaryDetailView,summaryDetailTitle,memoryRows,pageHeading,formatDate,prototypeView,prototypePages,roadmapCard,featureStatus,pageState,completedViews,completedFeaturePanels,projectContextView} from './visuals.mjs';
-import {SessionState} from './session-state.mjs';
+import {projectProfileView,overviewView,libraryView,summariesView,auditView,memoryDetailView,versionChainView,revisionDifference,summaryDetailView,summaryDetailTitle,memoryRows,pageHeading,formatDate,prototypeView,prototypePages,roadmapCard,featureStatus,pageState,completedViews,completedFeaturePanels,projectContextView} from './visuals.mjs';
+import {SessionState,LatestRead,MemorySelection,SELECTION_LIMIT,readMemoryDetail} from './session-state.mjs';
 import {mountConnections} from './connections.mjs';
 import {mountAgents} from './agents.mjs';
 import {mountTaskWorkflows} from './task-workflows.mjs';
@@ -18,11 +18,10 @@ const state=new SessionState(document.body.dataset.account);
 const page=document.body.dataset.page;
 const WIDE_PANE=window.matchMedia('(min-width: 1180px)');
 let capabilities={enabled:false,writable:false},actions,connections,featureReads,taskWorkflows,memoryReview,overview,searchFeedback,auditFilters={},auditSource='core',auditGroup='memory',auditPages={},auditCursor='';
-let requestSequence=0,detailSequence=0,currentData=null,detailData=null,lastFocus=null,detailKind='memory',detailStack=[];
+const pageReads=new LatestRead(),detailReads=new LatestRead();
+let currentData=null,detailData=null,lastFocus=null,detailKind='memory',detailStack=[];
 let detailMeta=null,query='',searchMode='hybrid',kind='',concept='',status='active',topic='',origin='',review='',offset=0;
-// Library selection: explicit IDs (kept across pages, up to SELECTION_LIMIT) or everything matching the filter.
-// selected maps memory_id → the text its list row already showed (kept for confirmations across pages).
-let selected=new Map(),selectAll=false,facets=null;
+const selected=new MemorySelection();
 // Tasks page: project and task list offsets, and the inline context request currently owned by each row.
 let projectOffset=0,projectArchived='false',taskOffset=0,contextGeneration=0;const contextRequests=new Map();
 
@@ -50,19 +49,22 @@ nav?.addEventListener('focusin',event=>revealNavigation(event.target.closest?.('
 const revealCurrentNavigation=()=>revealNavigation(nav?.querySelector('a[aria-current="page"]'));
 compactNav.addEventListener('change',revealCurrentNavigation);requestAnimationFrame(revealCurrentNavigation);
 
-function clear() {
- memoryReview?.clear();
+function disposePageViews(){
  searchFeedback?.dispose();searchFeedback=null;
- actions?.clear();connections?.clear();featureReads?.clear();taskWorkflows?.clear();overview?.dispose();overview=null;state.clear();requestSequence++;detailSequence++;contextGeneration++;contextRequests.clear();projectOffset=0;projectArchived='false';taskOffset=0;
- currentData=null;detailData=null;detailMeta=null;detailStack=[];query='';kind='';concept='';status='active';topic='';origin='';review='';searchMode='hybrid';offset=0;selected=new Map();selectAll=false;facets=null;auditFilters={};auditSource='core';auditGroup='memory';auditCursor='';auditPages={};auditDates?.close();
+ overview?.dispose();overview=null;
+}
+function clear() {
+ memoryReview?.clear();disposePageViews();
+ actions?.clear();connections?.clear();featureReads?.clear();taskWorkflows?.clear();state.clear();pageReads.cancel();contextGeneration++;contextRequests.clear();projectOffset=0;projectArchived='false';taskOffset=0;
+ currentData=null;detailData=null;detailMeta=null;detailStack=[];query='';kind='';concept='';status='active';topic='';origin='';review='';searchMode='hybrid';offset=0;selected.clear();auditFilters={};auditSource='core';auditGroup='memory';auditCursor='';auditPages={};auditDates?.close();
  detail.replaceChildren();closePane();root.replaceChildren();document.body.removeAttribute('data-csrf');
  for(const input of document.querySelectorAll('input'))input.value='';
 }
-async function api(view,params={}) {
- const ticket=state.ticket();try {
-   const response=await fetch(`/console-api/${view}?${new URLSearchParams(Object.entries(params).filter(([,v])=>v!==undefined))}`,{credentials:'same-origin',cache:'no-store',signal:ticket.controller.signal});
-   if(response.status===401){clear();location.replace('/login');throw new Error('SESSION_REQUIRED');}
+async function api(view,params={},signal) {
+ const ticket=state.ticket(signal);try {
+   const response=await fetch(`/console-api/${view}?${new URLSearchParams(Object.entries(params).filter(([,v])=>v!==undefined))}`,{credentials:'same-origin',cache:'no-store',signal:ticket.signal});
    if(!state.accepts(ticket))throw new Error('STALE_ACCOUNT');
+   if(response.status===401){clear();location.replace('/login');throw new Error('SESSION_REQUIRED');}
    if(response.ok&&!state.acceptsResponse(ticket,response.headers.get('x-mnemuron-account-id'))){clear();location.replace('/login');throw new Error('STALE_ACCOUNT');}
    const data=await response.json();if(!state.accepts(ticket))throw new Error('STALE_ACCOUNT');
    if(!response.ok)throw requestError(data);return data;
@@ -103,13 +105,15 @@ function heading() {
 }
 
 function render(data) {
- searchFeedback?.dispose();searchFeedback=null;
- overview?.dispose();overview=null;
+ disposePageViews();
  // Replaced rows can never receive a context reply that was requested before this render.
  contextGeneration++;contextRequests.clear();
  let html='';
  if(page==='overview')html=overviewStatus(data)+overviewView(data,{t,memoryRows:rows=>memoryRows(rows,t),labels:capabilities.category_labels||{},taxonomy:capabilities.taxonomy?.categories||[],descriptions:capabilities.category_descriptions||{}});
- else if(page==='memories')html=libraryView(t,{data,query,searchMode,kind,concept,status,topic,origin,review,facets,selected:[...selected.keys()],selectAll,labels:capabilities.category_labels||{},categories:capabilities.taxonomy?.categories||[],focusSources:new URLSearchParams(location.search).get('focus')==='sources',readOnly:!canAct(capabilities,'memory.create'),allowedActions:capabilities.allowed_actions||[],pagination:pagination(data),failure:data.read_failure});
+ else if(page==='memories'){
+  selected.reconcile(data.results||[]);
+  html=libraryView(t,{data,query,searchMode,kind,concept,status,topic,origin,review,facets:data.facets,selected:selected.ids(),labels:capabilities.category_labels||{},categories:capabilities.taxonomy?.categories||[],focusSources:new URLSearchParams(location.search).get('focus')==='sources',readOnly:!canAct(capabilities,'memory.create'),allowedActions:capabilities.allowed_actions||[],pagination:pagination(data),failure:data.read_failure});
+ }
  else if(page==='summaries')html=summariesView(t,{data,pagination:pagination(data),labels:capabilities.category_labels||{}});
  else if(page==='audit'&&auditGroup==='config')html=auditView(t,{group:'config'})+configHistoryCard(data);
  else if(page==='audit')html=auditView(t,{data,source:'grouped',group:auditGroup,pagination:pagination(data),filters:auditFilters});
@@ -126,31 +130,41 @@ function render(data) {
  if(page==='overview'){const account=state.account;overview=mountOverview({api,root,data,isActive:()=>!!account&&state.account===account,openMemory:openFromMap});}
  if(page==='memories'){const account=state.account;searchFeedback=mountSearchFeedback({root,data,api,mutate,writable:canAct(capabilities,'search.feedback'),isActive:()=>!!account&&state.account===account});syncAppearance();}
 }
-function updateMemorySelection() {
- const toolbar=root.querySelector('[data-memory-selection]');if(!toolbar||selectAll)return;
- const boxes=[...root.querySelectorAll('[data-batch-memory]')];
- for(const box of boxes)if(box.checked)selected.set(box.dataset.batchMemory,(box.closest('tr')?.querySelector('.memory-text')||box.closest('tr')?.querySelector('.memory-title'))?.textContent||'');else selected.delete(box.dataset.batchMemory);
- const count=selected.size,limit=50;
+function updateMemorySelection(box) {
+ const toolbar=root.querySelector('[data-memory-selection]');if(!toolbar)return;
+ if(box){
+   const id=box.dataset.batchMemory;
+   if(!box.checked)selected.remove(id);
+   else{
+     const row=currentData?.results?.find(item=>item.memory_id===id);
+     const snippet=box.closest('tr')?.querySelector('.memory-text')?.textContent||row?.content||row?.title||'';
+     box.checked=selected.select(row,snippet);
+   }
+ }
+ const count=selected.size;
  toolbar.querySelector('[data-selection-count]').textContent=String(count);
- // Batch retract (and the older batch classify) stay bounded at 50 per request.
- for(const button of toolbar.querySelectorAll('[data-console-action]'))button.disabled=count===0||count>50;
- toolbar.querySelector('[data-clear-selection]').disabled=count===0;
- for(const box of boxes){box.disabled=!box.checked&&count>=limit;box.closest('tr').toggleAttribute('data-batch-selected',box.checked);}
+ for(const button of toolbar.querySelectorAll('[data-console-action],[data-clear-selection]'))button.disabled=!count;
+ for(const input of root.querySelectorAll('[data-batch-memory]')){
+   input.disabled=!input.checked&&count>=SELECTION_LIMIT;
+   input.closest('tr').toggleAttribute('data-batch-selected',input.checked);
+ }
 }
-const resetSelection=()=>{selected=new Map();selectAll=false;};
-/** What the organize dialog acts on: the explicit selection, or the current filter (lexical, active only). */
-function librarySelection(){
- if(!selectAll)return {memory_ids:[...selected.keys()],snippets:Object.fromEntries(selected)};
- const filter={...(query?{query}:{}),...(topic?{topic}:{}),...(origin?{origin}:{}),...(review?{review}:{})};
- return Object.keys(filter).length?filter:{all:true};
+// During a filter change the search form remains usable. Previous rows cannot
+// be picked for the incoming query or receive votes meant for its results.
+function setLibraryPending(pending){
+ for(const region of root.querySelectorAll('.memory-library,[data-search-feedback]')){
+   region.inert=pending;
+   if(pending)region.setAttribute('aria-busy','true');else region.removeAttribute('aria-busy');
+ }
 }
 async function load({retainOnError=false}={}) {
- const sequence=++requestSequence;
+ const signal=pageReads.begin(),current=()=>!signal.aborted&&!!state.account;
+ const fetchPage=(view,params)=>api(view,params,signal);
  if(page==='resume'||page==='system'&&!capabilities.operator){currentData={};render(currentData);return;}
- const extras=async()=>Object.fromEntries(await Promise.all((completedViews[page]||[]).map(async view=>{try{return [view,await api(view,{})];}catch{return [view,null];}})));
+ const extras=async()=>Object.fromEntries(await Promise.all((completedViews[page]||[]).map(async view=>{try{return [view,await fetchPage(view,{})];}catch{return [view,null];}})));
  // Prototype pages read existing views for their live cards; a failure only degrades that card.
  if(page==='tasks'||page==='system'){
-   const read=async(view,params)=>{try{return await api(view,params);}catch(e){if(sequence!==requestSequence||!state.account||e.name==='AbortError'||retainOnError&&currentData)throw e;return null;}};
+   const read=async(view,params)=>{try{return await fetchPage(view,params);}catch(e){if(!current()||e.name==='AbortError'||retainOnError&&currentData)throw e;return null;}};
    let data;
    try{
      if(page==='system')data={};
@@ -159,33 +173,39 @@ async function load({retainOnError=false}={}) {
        // A page emptied by a change (its last row archived, restored or moved) steps back to the previous page.
        const emptied=(list,at)=>Array.isArray(list)&&!list.length&&at>0;
        if(emptied(projects?.projects,projectOffset)||emptied(tasks?.tasks,taskOffset)){
-         if(sequence!==requestSequence||!state.account)return;
+         if(!current())return;
          if(emptied(projects?.projects,projectOffset))projectOffset=Math.max(0,projectOffset-25);
          if(emptied(tasks?.tasks,taskOffset))taskOffset=Math.max(0,taskOffset-10);
          return load({retainOnError});
        }
        data={...(projects??{unavailable:true}),features:{'task-branches':tasks}};
-       if(sequence!==requestSequence||!state.account)return;currentData=data;render(data);return;
+       if(!current())return;currentData=data;render(data);return;
      }
      data.features=await extras();
-   }catch(error){if(retainOnError&&currentData&&sequence===requestSequence&&state.account&&error.name!=='AbortError')throw error;return;}
-   if(sequence!==requestSequence||!state.account)return;currentData=data;render(data);return;
+   }catch(error){if(retainOnError&&currentData&&current()&&error.name!=='AbortError')throw error;return;}
+   if(!current())return;currentData=data;render(data);return;
  }
+ if(page==='memories')setLibraryPending(true);
  try {
    const params=page==='connections'?connections.query():page==='memories'?{offset,limit:25,...(query?{query,mode:searchMode}:{}),...(kind?{kind}:{}),...(concept?{concept}:{}),...(status!=='all'?{status}:{}),...(topic?{topic}:{}),...(origin?{origin}:{}),...(review?{review}:{})}:['jobs','summaries','audit'].includes(page)?{...(page==='audit'?{...auditParams(),...(auditCursor?{cursor:auditCursor}:{})}:{offset}),...(page==='jobs'?{group:'batch'}:{}),limit:25}:{};
    // Library facets are a separate read: if it fails only the sidebar degrades, never the list.
-   const facetRead=page==='memories'?api('memories',{part:'facets'}).catch(e=>{if(e.message==='STALE_ACCOUNT'||e.name==='AbortError')throw e;return null;}):null;
-   const [data,features,facetData]=await Promise.all([page==='audit'&&auditGroup==='config'?api('config',{limit:100}):api(page,params),extras(),facetRead]);data.features=features;
-   if(page==='memories')facets=facetData;
-   if(sequence!==requestSequence||!state.account)return;currentData=data;render(data);
- }catch(e){if(sequence!==requestSequence||!state.account||e.name==='AbortError')return;
+   const facetRead=page==='memories'?fetchPage('memories',{part:'facets'}).catch(e=>{if(e.message==='STALE_ACCOUNT'||e.name==='AbortError')throw e;return null;}):null;
+   const [data,features,facetData]=await Promise.all([page==='audit'&&auditGroup==='config'?fetchPage('config',{limit:100}):fetchPage(page,params),extras(),facetRead]);data.features=features;
+   if(!current())return;
+   if(page==='memories')data.facets=facetData;
+   currentData=data;render(data);
+ }catch(e){if(!current()||e.name==='AbortError')return;
    // Agent issuance has already rendered its one-time credential. Let its caller
    // report a failed refresh without replacing that result with a page error.
    if(retainOnError&&currentData)throw e;
    if(page==='memories'&&e.message==='SEMANTIC_UNAVAILABLE'){
      currentData={results:[],read_failure:{code:e.message,degradation_code:e.degradation_code}};render(currentData);return;
    }
-   root.innerHTML=`${pageHeading(t,{title:page})}<div class="card" role="alert">${l(e.message==='BLOCKED_POLICY'?'blocked':'unavailable','h2')}${l('errorNote','p')}<button type="button" data-retry>${l('retry')}</button></div>`;}
+   disposePageViews();
+   root.innerHTML=`${pageHeading(t,{title:page})}<div class="card" role="alert">${l(e.message==='BLOCKED_POLICY'?'blocked':'unavailable','h2')}${l('errorNote','p')}<button type="button" data-retry>${l('retry')}</button></div>`;
+ }finally{
+   if(page==='memories'&&current())setLibraryPending(false);
+ }
 }
 
 // Detail pane: docked beside the list on wide screens, modal on narrow ones.
@@ -198,42 +218,48 @@ function openPane(title) {
 // A catalog key is translated (and re-translated on language change); a memory title is shown as stored text.
 function setPaneTitle(key,text){const heading=document.getElementById('detail-title');
  if(text){delete heading.dataset.i18n;heading.textContent=text;heading.title=text;}else{heading.dataset.i18n=key;heading.textContent=t(key);heading.removeAttribute('title');}}
-function closePane(){if(pane.open)pane.close();}
-function beginDetail(kind,title){detailKind=kind;detailStack=[];detail.innerHTML=l('loading','p');openPane(title);}
+function closePane(){detailReads.cancel();if(pane.open)pane.close();}
+function beginDetail(kind,title,first){
+ const signal=detailReads.begin();
+ if(first){detailKind=kind;detailData=null;detailMeta=null;detailStack=[];markSelected();openPane(title);}
+ detail.innerHTML=l('loading','p');
+ return signal;
+}
+function detailFailure(error,signal,title,first){
+ if(!state.account||signal.aborted||error.name==='AbortError')return;
+ detailData=null;detailMeta=null;markSelected();setPaneTitle(title);
+ detail.innerHTML=changed(error,!first&&detailStack.length>0);
+}
 function markSelected(){
  const memoryId=detailKind==='memory'?detailData?.memory?.memory_id:null,summaryId=detailKind==='summary'?detailData?.results?.[0]?.summary_id:null;
  for(const node of root.querySelectorAll('[data-memory],[data-summary]'))node.toggleAttribute('data-selected',(!!memoryId&&node.dataset.memory===memoryId)||(!!summaryId&&node.dataset.summary===summaryId));
 }
-const detailActions=memoryId=>[['memory.correct','editMemory'],['memory.retract','retractMemory'],].filter(([a])=>canAct(capabilities,a)).map(([a,k])=>actionButton(a,k,{id:memoryId})).join('');
+const detailActions=(memoryId,revision)=>[['memory.correct','editMemory'],['memory.retract','retractMemory'],].filter(([a])=>canAct(capabilities,a)).map(([a,k])=>actionButton(a,k,{id:memoryId,revision})).join('');
 // A failed detail read keeps an in-pane way back to the list; nothing stale stays on screen.
 // A failed read opened from another detail (a summary's cited source) can also return to that detail.
 const changed=(e,returnable=false)=>`<div role="alert">${l(/VERSION_CHANGED|MANIFEST_CHANGED/.test(e.message)?'changed':'unavailable','p')}</div><div class="pagination">${returnable?`<button type="button" data-detail-return>${l('previous')}</button>`:''}<button type="button" data-close>${l('backToList')}</button></div>`;
 async function openMemory(params,first=false,back=false) {
- 
- const sequence=++detailSequence;
- if(first){detailMeta=null;beginDetail('memory','detail');}
+ const signal=beginDetail('memory','detail',first);
  try{
-   // Metadata (title, category, provenance) is optional: the body still renders if that read fails.
-   const cached=detailMeta?.memory_id===params.memory_id?detailMeta:null;
-   const [data,fetched]=await Promise.all([api('memory',params),cached||!params.memory_id?cached:api('memory-meta',{memory_id:params.memory_id}).catch(e=>{if(e.message==='STALE_ACCOUNT'||e.name==='AbortError')throw e;return null;})]);
-   if(!state.account||sequence!==detailSequence)return;detailData=data;
-   const meta=fetched?.memory_id===data.memory.memory_id?fetched:detailMeta?.memory_id===data.memory.memory_id?detailMeta:null;detailMeta=meta;
+   const {data,meta}=await readMemoryDetail(api,params,detailMeta,signal);
+   if(!state.account||signal.aborted)return;
+   detailData=data;detailMeta=meta;
    if(!back)detailStack.push({kind:'memory',params:{...params,revision:data.revision,source_version:data.source_manifest?.source_version}});
    setPaneTitle('detail',meta?.title);detailKind='memory';
-   detail.innerHTML=memoryDetailView(t,data,{actions:detailActions(data.memory.memory_id),canGoBack:detailStack.length>1,meta,labels:capabilities.category_labels||{}});
+   detail.innerHTML=memoryDetailView(t,data,{actions:detailActions(data.memory.memory_id,data.revision),canGoBack:detailStack.length>1,meta,labels:capabilities.category_labels||{}});
    if(data.memory.status==='active')detail.insertAdjacentHTML('afterbegin',reviewButton('memory',data.memory.memory_id));
-   void loadMemoryProcessing(data.memory.memory_id,data.revision,sequence);
-   if(data.memory.lifecycle?.supersedes_memory_id||data.memory.lifecycle?.superseded_by_memory_id)void loadVersionChain(data.memory.memory_id,sequence);
+   void loadMemoryProcessing(data.memory.memory_id,data.revision,signal);
+   if(data.memory.lifecycle?.supersedes_memory_id||data.memory.lifecycle?.superseded_by_memory_id)void loadVersionChain(data.memory.memory_id,signal);
    markSelected();}
- catch(e){if(!state.account||sequence!==detailSequence||e.name==='AbortError')return;detailData=null;detail.innerHTML=changed(e,!first&&detailStack.length>0);}
+ catch(e){detailFailure(e,signal,'detail',first);}
 }
-async function loadMemoryProcessing(memory_id,revision,sequence){
+async function loadMemoryProcessing(memory_id,revision,signal){
  const target=detail.querySelector('[data-memory-processing]');if(!target)return;
  target.innerHTML=l('loading','p');
- try{const data=await api('memory-processing',{memory_id,revision});
-  if(!state.account||sequence!==detailSequence||target!==detail.querySelector('[data-memory-processing]'))return;
+ try{const data=await api('memory-processing',{memory_id,revision},signal);
+  if(!state.account||signal.aborted||target!==detail.querySelector('[data-memory-processing]'))return;
   target.innerHTML=memoryProcessingView(t,data,{writable:canAct(capabilities,'processing.preview')});
- }catch(e){if(!state.account||sequence!==detailSequence||e.name==='AbortError'||e.message==='STALE_ACCOUNT'||target!==detail.querySelector('[data-memory-processing]'))return;
+ }catch(e){if(!state.account||signal.aborted||e.name==='AbortError'||e.message==='STALE_ACCOUNT'||target!==detail.querySelector('[data-memory-processing]'))return;
   target.innerHTML=`<p role="status">${esc(t(e.message==='MEMORY_VERSION_CHANGED'?'changed':'processingEvidenceUnavailable'))}</p><button type="button" data-processing-refresh>${esc(t('retry'))}</button>`;}
 }
 // Version chain: the correction lineage of the open memory (each correction is a replacement record). A version's
@@ -256,35 +282,33 @@ async function watchConfig(){
  document.getElementById('console-root')?.prepend(banner);setTimeout(()=>banner.remove(),10000);
 }
 setInterval(()=>void watchConfig(),CONFIG_POLL_MS);
-async function loadVersionChain(memory_id,sequence){
- const slot=()=>sequence===detailSequence?detail.querySelector(`[data-version-chain="${CSS.escape(memory_id)}"]`):null;
- try{const d=await api('memory-versions',{memory_id,chain:'1'});const el=slot();if(!el)return;el.innerHTML=versionChainView(t,d.chain||[],{truncated:d.truncated,current:memory_id});syncAppearance();}
+async function loadVersionChain(memory_id,signal){
+ const slot=()=>!signal.aborted?detail.querySelector(`[data-version-chain="${CSS.escape(memory_id)}"]`):null;
+ try{const d=await api('memory-versions',{memory_id,chain:'1'},signal);const el=slot();if(!el)return;el.innerHTML=versionChainView(t,d.chain||[],{truncated:d.truncated,current:memory_id});syncAppearance();}
  catch(e){const el=slot();if(el&&e.name!=='AbortError')el.innerHTML=versionChainView(t,[]);}
 }
 async function showVersionChange(button){
  const out=button.closest('.version-step')?.querySelector('[data-version-diff]');if(!out)return;
  if(!out.hidden){out.hidden=true;button.setAttribute('aria-expanded','false');button.textContent=t('versionShowChange');return;}
  out.hidden=false;button.setAttribute('aria-expanded','true');button.textContent=t('versionHideChange');if(out.dataset.loaded)return;out.textContent=t('loading');
- const sequence=detailSequence,{before,beforeRevision,after,afterRevision}=button.dataset;
- try{const [old,next]=await Promise.all([[before,beforeRevision],[after,afterRevision]].map(([memory_id,revision])=>api('memory-versions',{memory_id,revision})));if(sequence!==detailSequence||!out.isConnected)return;
+ const signal=detailReads.signal,{before,beforeRevision,after,afterRevision}=button.dataset;if(!signal)return;
+ try{const [old,next]=await Promise.all([[before,beforeRevision],[after,afterRevision]].map(([memory_id,revision])=>api('memory-versions',{memory_id,revision},signal)));if(signal.aborted||!out.isConnected)return;
   const [a,b]=revisionDifference(old.content,next.content),trim=(text,end)=>text.length>80?(end?text.slice(0,80)+'…':'…'+text.slice(-80)):text;out.replaceChildren();
   if(!a.changed&&!b.changed&&old.content_complete&&next.content_complete){const p=document.createElement('p');p.className='muted';p.textContent=t('versionChangeNone');out.append(p);}
   else{const p=document.createElement('p'),del=document.createElement('del'),ins=document.createElement('ins');p.className='version-diff-text';del.textContent=a.changed;ins.textContent=b.changed;
    p.append(document.createTextNode(trim(a.prefix,false)),del,ins,document.createTextNode(trim(b.suffix,true)));out.append(p);}
   if(!old.content_complete||!next.content_complete){const p=document.createElement('p');p.className='muted';p.textContent=t('versionChangeTruncated');out.append(p);}
   out.dataset.loaded='true';}
- catch(e){if(out.isConnected)out.textContent=t(e.message);}
+ catch(e){if(!signal.aborted&&out.isConnected)out.textContent=t(e.message);}
 }
 detail.addEventListener('click',event=>{const button=event.target.closest('[data-version-change]');if(button){event.preventDefault();void showVersionChange(button);}});
 async function openSummary(params,first=false,back=false) {
- 
- const sequence=++detailSequence;
- if(first)beginDetail('summary','summaries');
- try{const data=await api('summary',params);if(!state.account||sequence!==detailSequence)return;detailData=data;if(!back)detailStack.push({kind:'summary',params});
+ const signal=beginDetail('summary','summaries',first);
+ try{const data=await api('summary',params,signal);if(!state.account||signal.aborted)return;detailData=data;if(!back)detailStack.push({kind:'summary',params});
    setPaneTitle('summaries',summaryDetailTitle(t,data));detailKind='summary';
    detail.innerHTML=summaryDetailView(t,data,{canGoBack:detailStack.length>1,tools:reviewButton('summary',data.results?.[0]?.summary_id||params.summary_id)});markSelected();
    pane.scrollTop=0;if(!first){const title=document.getElementById('detail-title');title.tabIndex=-1;title.focus({preventScroll:true});}}
- catch(e){if(!state.account||sequence!==detailSequence||e.name==='AbortError')return;detailData=null;detail.innerHTML=changed(e,!first&&detailStack.length>0);}
+ catch(e){detailFailure(e,signal,'summaries',first);}
 }
 
 // Inline project context. Each row owns at most one request; a reply is shown only while that row still
@@ -305,7 +329,7 @@ function toggleContext(button){
  button.setAttribute('aria-expanded','true');void loadContext(button);
 }
 document.addEventListener('click',event=>{
- if(event.target.closest('[data-processing-refresh]')&&detailKind==='memory'&&detailData){void loadMemoryProcessing(detailData.memory.memory_id,detailData.revision,detailSequence);return;}
+ if(event.target.closest('[data-processing-refresh]')&&detailKind==='memory'&&detailData&&detailReads.signal){void loadMemoryProcessing(detailData.memory.memory_id,detailData.revision,detailReads.signal);return;}
  const context=event.target.closest('[data-project-context]');if(context){toggleContext(context);return;}
  const retry=event.target.closest('[data-project-context-retry]');if(retry){const button=[...root.querySelectorAll('[data-project-context]')].find(b=>b.dataset.projectContext===retry.dataset.projectContextRetry);if(button)void loadContext(button);return;}
  const projectView=event.target.closest('[data-project-view]');if(projectView){projectArchived=['true','deleted'].includes(projectView.dataset.projectView)?projectView.dataset.projectView:'false';projectOffset=0;void load();return;}
@@ -313,7 +337,7 @@ document.addEventListener('click',event=>{
  const taskPage=event.target.closest('[data-task-offset]');if(taskPage){taskOffset=Number(taskPage.dataset.taskOffset);void load();return;}
 });
 document.addEventListener('click',event=>{
- if(event.target.closest('[data-clear-selection]')){const all=selectAll;resetSelection();if(all)render(currentData);else{for(const box of root.querySelectorAll('[data-batch-memory]'))box.checked=false;updateMemorySelection();}return;}
+ if(event.target.closest('[data-clear-selection]')){selected.clear();for(const box of root.querySelectorAll('[data-batch-memory]'))box.checked=false;updateMemorySelection();return;}
  // A source cited by the open summary stacks on it, so Back returns to that summary; any other
  // memory link starts a fresh detail as before.
  const memory=event.target.closest('[data-memory]');if(memory){const fromSummary=detailKind==='summary'&&!!memory.closest('#memory-content .claim-list');
@@ -327,26 +351,25 @@ document.addEventListener('click',event=>{
  const stream=event.target.closest('[data-audit-group]');if(stream&&page==='audit'&&AUDIT_TABS.includes(stream.dataset.auditGroup)){auditPages[auditGroup]={cursor:auditCursor,filters:{...auditFilters},history:auditPages[auditGroup]?.history||[]};auditGroup=stream.dataset.auditGroup;auditCursor=auditPages[auditGroup]?.cursor||'';auditFilters={...auditPages[auditGroup]?.filters};featureReads.invalidateAudit();auditDates?.close();closePane();saveLocation();void load();return;}
  if(page==='audit'&&event.target.closest('[data-audit-next]')&&currentData?.next_cursor){const h=auditPages[auditGroup]?.history||[];h.push(auditCursor);auditPages[auditGroup]={...auditPages[auditGroup],history:h};auditCursor=currentData.next_cursor;saveLocation();void load();return;}
  if(page==='audit'&&event.target.closest('[data-audit-prev]')){auditCursor=auditPages[auditGroup]?.history?.pop()||'';saveLocation();void load();return;}
- const pager=event.target.closest('[data-offset]');if(pager){offset=Number(pager.dataset.offset);if(selectAll)resetSelection();saveLocation();void load();}
- if(event.target.closest('[data-review-toggle]')){review=review?'':'stale';if(review)status='active';offset=0;resetSelection();saveLocation();void load();return;}
- if(event.target.closest('[data-reset-filters]')){query='';kind='';concept='';status='active';topic='';origin='';review='';searchMode=capabilities.default_retrieval_mode||'hybrid';offset=0;resetSelection();saveLocation();void load();}
+ const pager=event.target.closest('[data-offset]');if(pager){offset=Number(pager.dataset.offset);saveLocation();void load();}
+ if(event.target.closest('[data-review-toggle]')){review=review?'':'stale';if(review)status='active';offset=0;selected.clear();saveLocation();void load();return;}
+ if(event.target.closest('[data-reset-filters]')){query='';kind='';concept='';status='active';topic='';origin='';review='';searchMode=capabilities.default_retrieval_mode||'hybrid';offset=0;selected.clear();saveLocation();void load();}
  const facet=event.target.closest('[data-facet]');if(facet&&page==='memories'){const value=facet.dataset.value||'';
    if(facet.dataset.facet==='kind')kind=kind===value&&value?'':value;else if(facet.dataset.facet==='concept')concept=concept===value?'':value;else if(facet.dataset.facet==='topic')topic=topic===value?'':value;else if(facet.dataset.facet==='origin')origin=origin===value?'':value;
-   offset=0;resetSelection();saveLocation();void load();return;}
- const clearFacet=event.target.closest('[data-clear-facet]');if(clearFacet){if(clearFacet.dataset.clearFacet==='topic')topic='';else if(clearFacet.dataset.clearFacet==='concept')concept='';else if(clearFacet.dataset.clearFacet==='review')review='';else origin='';offset=0;resetSelection();saveLocation();void load();return;}
- if(event.target.closest('[data-select-all]')){selectAll=true;selected=new Map();render(currentData);return;}
+   offset=0;selected.clear();saveLocation();void load();return;}
+ const clearFacet=event.target.closest('[data-clear-facet]');if(clearFacet){if(clearFacet.dataset.clearFacet==='topic')topic='';else if(clearFacet.dataset.clearFacet==='concept')concept='';else if(clearFacet.dataset.clearFacet==='review')review='';else origin='';offset=0;selected.clear();saveLocation();void load();return;}
  if(event.target.closest('[data-retry]'))void load();
 });
-document.addEventListener('change',event=>{if(event.target.matches('[data-batch-memory]'))updateMemorySelection();});
+document.addEventListener('change',event=>{if(event.target.matches('[data-batch-memory]'))updateMemorySelection(event.target);});
 document.addEventListener('submit',event=>{
  if(event.target.matches('[data-page-jump]')){event.preventDefault();const form=event.target,pages=Number(form.dataset.pages),size=Number(form.dataset.pageSize),n=Math.round(Number(new FormData(form).get('page')));
   if(!Number.isFinite(n)||n<1||n>pages){const field=form.elements.page;field.setCustomValidity(`1–${pages}`);field.reportValidity();field.setCustomValidity('');return;}
-  offset=(n-1)*size;if(selectAll)resetSelection();saveLocation();void load();return;}
+  offset=(n-1)*size;saveLocation();void load();return;}
  if(event.target.id==='audit-filter'){event.preventDefault();const values=Object.fromEntries(new FormData(event.target));try{Object.assign(values,auditDateRange(values.from,values.to));}catch(e){const field=event.target.elements.to;field.setCustomValidity(t(e.message));field.reportValidity();return;}auditFilters=values;auditCursor='';auditPages[auditGroup]={history:[]};featureReads.invalidateAudit();saveLocation();void load();}
- if(event.target.id==='search-form'){event.preventDefault();const f=new FormData(event.target);query=String(f.get('query')||'');searchMode=String(f.get('search_mode')||'hybrid');kind=String(f.get('kind')||'');status=String(f.get('status')||'active');if(f.has('origin'))origin=String(f.get('origin')||'');offset=0;resetSelection();saveLocation();void load();}
- if(event.target.getAttribute('action')==='/console-api/logout'){requestSequence++;detailSequence++;for(const c of state.controllers)c.abort();root.replaceChildren();detail.replaceChildren();closePane();currentData=null;detailData=null;detailMeta=null;}
+ if(event.target.id==='search-form'){event.preventDefault();const f=new FormData(event.target);query=String(f.get('query')||'');searchMode=String(f.get('search_mode')||'hybrid');kind=String(f.get('kind')||'');status=String(f.get('status')||'active');if(f.has('origin'))origin=String(f.get('origin')||'');offset=0;selected.clear();saveLocation();void load();}
+ if(event.target.getAttribute('action')==='/console-api/logout'){disposePageViews();pageReads.cancel();selected.clear();for(const c of state.controllers)c.abort();root.replaceChildren();detail.replaceChildren();closePane();currentData=null;detailData=null;detailMeta=null;}
 });
-pane.addEventListener('close',()=>{detailSequence++;detailData=null;detailMeta=null;detailStack=[];detail.replaceChildren();document.body.classList.remove('pane-open');markSelected();lastFocus?.isConnected&&lastFocus.focus();lastFocus=null;});
+pane.addEventListener('close',()=>{if(pane.open)return;detailReads.cancel();detailData=null;detailMeta=null;detailStack=[];detail.replaceChildren();document.body.classList.remove('pane-open');markSelected();lastFocus?.isConnected&&lastFocus.focus();lastFocus=null;});
 // Keyboard shortcuts focus an existing page search only; never navigate from pages without search.
 document.addEventListener('keydown',event=>{
  if(event.key==='Escape'&&pane.open&&!document.querySelector('dialog[open]:modal')&&!document.querySelector('.select-popup:popover-open')){closePane();return;}
@@ -382,8 +405,8 @@ async function navBadges(){
 
 function auditParams(){return {group:auditGroup,...Object.fromEntries(Object.entries(auditFilters).filter(([,v])=>v))};}
 featureReads=mountFeatureReads({api,isActive:()=>!!state.account,getAuditParams:auditParams});
-actions=mountActions({api,mutate,getData:()=>currentData||{},getCaps:()=>capabilities,getFacets:()=>facets,getSelection:librarySelection,
-  reload:async({keepSelection=false}={})=>{closePane();if(!keepSelection)resetSelection();try{capabilities={...capabilities,...await api('capabilities')};}catch{}await load();},isActive:()=>!!state.account});
+actions=mountActions({api,mutate,getData:()=>currentData||{},getCaps:()=>capabilities,getSelection:()=>selected.snapshot(),
+  reload:async({keepSelection=false}={})=>{closePane();if(!keepSelection)selected.clear();try{capabilities={...capabilities,...await api('capabilities')};}catch{}await load();},isActive:()=>!!state.account});
 connections=mountConnections({api,mutate,getCaps:()=>capabilities,reload:load,isActive:()=>!!state.account});
 taskWorkflows=mountTaskWorkflows({api,mutate,getCaps:()=>capabilities,getData:()=>currentData||{},getAccount:()=>state.account,
  isActive:()=>!!state.account&&page==='tasks',reload:()=>load({retainOnError:true}),syncAppearance});

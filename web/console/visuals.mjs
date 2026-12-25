@@ -1,3 +1,4 @@
+import {SELECTION_LIMIT} from './session-state.mjs';
 import {auditLocalValue} from './audit.mjs';
 import {pagePath,navigationPages} from './routes.mjs';
 import {retrievalReasonKey} from './catalog.mjs';
@@ -204,21 +205,25 @@ const kindKey = kind => KINDS.includes(kind) ? 'kind_' + kind : 'kind_none';
 export const kindPill = (t, kind) => html`<span class="kind-pill" data-group="${kindGroup(kind)}">${i18n(t, kindKey(kind))}</span>`;
 /** Strength 1–10 as a ten-step bar plus the figure; '—' when the writer gave none. Drawn in SVG (no inline styles). */
 export const strengthMeter = (t, value) => Number.isInteger(value) ? html`<span class="strength" title="${t('strength')} ${value}/10"><svg viewBox="0 0 50 8" aria-hidden="true" focusable="false"><rect class="track" width="50" height="8" rx="2"/><rect class="fill" width="${value * 5}" height="8" rx="2"/></svg><b>${value}</b></span>` : html`<span class="muted">—</span>`;
-export const SELECTION_LIMIT = 100;
+export {SELECTION_LIMIT};
 
-/** Library: facets, filters, a four-column table, one organize toolbar and a pager. The detail opens in the side pane. */
-export function libraryView(t, {data, query = '', searchMode = 'lexical', kind = '', concept = '', status = '', topic = '', origin = '', review = '', categories = [], labels = {}, facets, selected = [], selectAll = false, focusSources = false, readOnly = false, allowedActions = [], pagination = '', failure = null}) {
+/** Library: facets, filters, a four-column table, one batch toolbar and a pager. The detail opens in the side pane. */
+export function libraryView(t, {data, query = '', searchMode = 'lexical', kind = '', concept = '', status = '', topic = '', origin = '', review = '', categories = [], labels = {}, facets, selected = [], focusSources = false, readOnly = false, allowedActions = [], pagination = '', failure = null}) {
   const option = (value, key, current) => html`<option value="${value}"${value === current ? trusted(' selected') : ''} data-i18n="${key}">${t(key)}</option>`;
   const rows = failure ? [] : data.results || [];
   const chosen = new Set(selected);
   // Explicit selection never expands to a filter-wide model grant; completed steps are skipped by the preview.
   const batchActions = [['memory.batch_retract', 'batchRetract']].filter(([action]) => allowedActions.includes(action));
   const repair=allowedActions.includes('processing.preview');
-  const selectable = (batchActions.length > 0||repair) && rows.some(m => m.status === 'active');
-  const count = selectAll ? null : chosen.size;
-  const selection = !failure && (selectable || selectAll) ? html`<div class="memory-selection" data-memory-selection${selectAll ? trusted(' data-select-all-active') : ''}>
-    <p role="status" aria-live="polite">${selectAll ? i18n(t, 'allMatchingSelected') : html`${i18n(t, 'selectedMemories')} <strong data-selection-count>${count}</strong> / 50`}</p>
-    <div class="actions">${batchActions.map(([action, label]) => html`<button type="button" data-console-action="${action}"${selectAll || !count ? trusted(' disabled') : ''}>${i18n(t, label)}</button>`)}${repair?['traits','summary','vector'].map(kind=>html`<button type="button" data-console-action="processing.preview" data-selection="true" data-kind="${kind}"${selectAll||!count?trusted(' disabled'):''}>${i18n(t,'processingRepair_'+kind)}</button>`):''}<button type="button" class="quiet" data-clear-selection${!count && !selectAll ? trusted(' disabled') : ''}>${i18n(t, 'clearSelection')}</button></div></div>` : '';
+  const count = chosen.size;
+  const selectable = (batchActions.length > 0 || repair) && (count > 0 || rows.some(m => m.status === 'active'));
+  const disabled = count > 0 && count <= SELECTION_LIMIT ? '' : trusted(' disabled');
+  const selection = !failure && selectable ? html`<div class="memory-selection" data-memory-selection>
+    <p role="status" aria-live="polite">${i18n(t, 'selectedMemories')} <strong data-selection-count>${count}</strong> / ${SELECTION_LIMIT}</p>
+    <div class="actions">${batchActions.map(([action, label]) => html`<button type="button" data-console-action="${action}"${disabled}>${i18n(t, label)}</button>`)}
+      ${repair ? ['traits','summary','vector'].map(kind => html`<button type="button" data-console-action="processing.preview" data-selection="true" data-kind="${kind}"${disabled}>${i18n(t, 'processingRepair_'+kind)}</button>`) : ''}
+      <button type="button" class="quiet" data-clear-selection${!count ? trusted(' disabled') : ''}>${i18n(t, 'clearSelection')}</button></div></div>` : '';
+  const checkbox = m => selectable && m.status === 'active' ? html`<input class="memory-select" type="checkbox" data-batch-memory="${m.memory_id}"${chosen.has(m.memory_id) ? trusted(' checked') : count >= SELECTION_LIMIT ? trusted(' disabled') : ''} data-i18n-aria-label="selectMemory" aria-label="${t('selectMemory')}">` : '';
   // A topic already shown as the title is not repeated; an imported namespace topic is a labelled tag.
   const topicChip = m => m.title_source === 'topic' ? '' : m.tag ? tagChip(t, m.tag) : m.topic && !m.title ? html`<button type="button" class="topic-chip" data-facet="topic" data-value="${m.topic}">${m.topic}</button>` : '';
   // Tag row: the project, then the writer's concepts, then the task hand-off type when it is not the default fact.
@@ -232,7 +237,7 @@ export function libraryView(t, {data, query = '', searchMode = 'lexical', kind =
   const table = failure ? html`<div role="alert" data-search-failure>${i18n(t,'searchUnavailableTitle','h2')}${i18n(t,retrievalReasonKey(failure.degradation_code),'p')}${i18n(t,'searchFailureRetained','p')}<button type="button" data-retry>${i18n(t,'retry')}</button></div>`
     : rows.length ? html`<div class="table-scroll"><table class="memory-table"><colgroup><col class="col-content"><col class="col-category"><col class="col-state"><col class="col-date"></colgroup>
     <thead><tr><th>${i18n(t, 'memories')}</th><th>${i18n(t, 'kind')}</th><th>${i18n(t, 'strength')}</th><th>${i18n(t, 'updated')}</th></tr></thead>
-    <tbody>${rows.map(m => html`<tr data-group="${kindGroup(m.kind)}"${chosen.has(m.memory_id) || (selectAll && m.status === 'active') ? trusted(' data-batch-selected') : ''}><td><div class="memory-content-cell">${selectable&&m.status==='active'?html`<input class="memory-select" type="checkbox" data-batch-memory="${m.memory_id}"${chosen.has(m.memory_id) || selectAll ? trusted(' checked') : ''}${selectAll ? trusted(' disabled') : ''} data-i18n-aria-label="selectMemory" aria-label="${t('selectMemory')}">`:''}<button type="button" class="memory-link" data-memory="${m.memory_id}">${memoryText(m)}${entityMatch(t,m)}</button></div><div class="memory-extra">${meta(m)}</div></td>
+    <tbody>${rows.map(m => html`<tr data-group="${kindGroup(m.kind)}"${chosen.has(m.memory_id) ? trusted(' data-batch-selected') : ''}><td><div class="memory-content-cell">${checkbox(m)}<button type="button" class="memory-link" data-memory="${m.memory_id}"${m.revision ? html` data-revision="${m.revision}"` : ''}>${memoryText(m)}${entityMatch(t,m)}</button></div><div class="memory-extra">${meta(m)}</div></td>
       <td>${kindPill(t, m.kind)}</td><td>${strengthMeter(t, m.strength)}</td><td class="memory-date"><time datetime="${m.updated_at || m.created_at || ''}" title="${formatDate(m.updated_at || m.created_at)}">${relativeTime(m.updated_at || m.created_at)}</time></td></tr>`)}</tbody></table></div>`
     : emptyState(t, query || kind || concept || topic || origin || (status && status !== 'all') ? 'emptyFiltered' : 'empty');
   const chips = [['review', review, review ? t('reviewChip') : ''], ['concept', concept, concept ? `${t('concepts')}：${concept}` : ''], ['topic', topic, topic], ['origin', origin, origin ? t(origin === 'imported' ? 'importedOrigin' : 'otherOrigin') : '']].filter(([, value]) => value);

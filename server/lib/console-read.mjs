@@ -164,7 +164,7 @@ export async function consoleRead(store,auth,view,params={}) {
       const f=organizer.filter(user,params);
       const feedback=response=>store.consoleService.searchFeedback.context(auth,f,response);
       // Preserve the revision read in the very same SELECT as the displayed body, not a later revision lookup.
-      const preview=row=>({...snippet(row),...(f.query?{revision:row.revision}:{})});
+      const preview=row=>({...snippet(row),revision:row.revision});
       if(f.query&&params.mode!=='lexical'){
         const statuses=f.status?[f.status]:['active','superseded','retracted'];
         const found=await store.searchMemories(auth,{query:f.query,limit:20,...(params.mode?{mode:params.mode}:{}),statuses,personal_model_only:true,[MEMORY_SEARCH_CONTEXT]:{filter:f}});
