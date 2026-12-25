@@ -77,6 +77,8 @@ Web grant endpoint, wildcard grant, automatic batch approval or Web scope change
 
 ## Read contract
 
+The gateway verifies each successful response against the submitted request. Search replies must identify a valid requested and effective mode, including when Core selected the default. A fallback needs an explicit supported reason. Memory and source cursors must advance independently, with unchanged identity and revision. Summary cursors must retain the exact filter and advance. A conflicting reply returns `CORE_RESPONSE_INVALID`. Legal identifier namespaces such as `synthetic:record` remain literal in Core paths.
+
 - `mnemuron_search_memories` accepts optional `mode=lexical|hybrid|semantic`.
   When omitted, the configured Core default still applies. Lexical requests do
   not embed the query. Hybrid responses report requested/effective mode and an

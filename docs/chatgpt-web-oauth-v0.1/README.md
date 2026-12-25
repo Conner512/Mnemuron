@@ -31,15 +31,15 @@ The gateway uses the official MCP SDK's stateless Streamable HTTP transport. Eve
 
 Only the local `issuer + immutable sub` mapping selects the Core user and agent. Tool parameters and `_meta` cannot select credentials or override that identity. This is one owner's authorized data, **not** per-project OAuth access control: project and task parameters narrow a query, not the underlying grant.
 
-Core additionally verifies the destination from the dedicated credential's `agent_id=chatgpt-web`. The gateway requires the matching `web-memory-visibility-v1` policy marker; an older Core or a generic agent key fails closed. Explicitly classified `public` memories are visible. `internal` and default `sensitive` memories need local, current-version Web grants; `secret` memories are never eligible. Model/embedding egress approval is not a Web grant. Changes and retractions invalidate existing grants, including history reads. No existing private memory is auto-approved during migration.
+Core verifies the destination from the dedicated credential's `agent_id=chatgpt-web`. The gateway checks the configured Web read policy, owner and agent instance. Under the per-memory policy a current grant or account-wide read setting permits access unless the owner denied it. Under the active-uniform policy the account's active memories are readable and historical rows keep the per-memory rules. See [read policy and configuration](../memory-read-policy-and-embedding-first-run.md). Model egress approval grants no Web access.
 
-`mnemuron_preview_project_context` is a compatibility memory filter, not project restoration: it requires an exact project identifier and only returns eligible memories. It omits Task fields, project metadata, checkpoints, recent raw activity and Resume instructions, regardless of response size. Use memory search for natural-language questions.
+`mnemuron_preview_project_context` returns eligible memories for an exact project identifier. It omits Task fields, project metadata, checkpoints, recent raw activity and Resume instructions. When no memory is available the next action is a memory search. A detail read needs a visible memory ID.
 
 See [Web memory read contract and local verification](web-memory-review.md) for upgrade precautions, explicit local grant management, summary cursors, error handling and remaining acceptance gates.
 
 See [Daily grant and individual read-audit operations](web-read-operations.md) for metadata-only grant inventory, per-request evidence and real-client acceptance.
 
-The gateway does not register memory writes, Resume confirmation, task switching, hooks, capture, or arbitrary REST proxying. It does not collect complete conversations or generate Stop ACKs. Existing local API-key clients and the Preview → Confirm → next-turn delivery → Stop ACK contract are unchanged. `production_ready` remains `false`.
+The read-only profile excludes memory writes, Resume confirmation, task switching, hooks, capture and arbitrary REST proxying. The separately configured [cloud write profile](../cloud-memory-phase-a.md) has its own grants. It does not collect complete conversations or generate Stop ACKs. Existing local API-key clients and the Preview → Confirm → next-turn delivery → Stop ACK contract are unchanged. `production_ready` remains `false`.
 
 ## Run the isolated test suite
 

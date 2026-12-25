@@ -172,9 +172,11 @@ test('A-T12/23: dropped post-COMMIT response is uncertain, same receipt recovers
     });outgoing.on('error',()=>res.destroy());req.pipe(outgoing);
   });await listen(proxy,port);t.after(()=>close(proxy));
   const client=new ReadonlyCoreClient({...f.gateway.config,core:{...f.gateway.config.core,base_url:`http://127.0.0.1:${port}`,credential_file:m.cloud_write.credential_file}},m.cloud_write);
-  const args=save();
+  // A namespace is legal in both the tool and Core operation IDs, including on the receipt route.
+  const args=save('synthetic:save:'+randomUUID());
   await assert.rejects(()=>prepareTool('mnemuron_save_memory',args,{config:f.gateway.config,auth,core:client,id:1}),{code:'OPERATION_STATUS_UNKNOWN'});
   const r=(await f.call('mnemuron_get_operation',{operation_id:args.operation_id})).data.result.structuredContent;
+  assert.equal(r.operation_id,args.operation_id);
   assert.equal(r.status,'committed');assert.deepEqual((await f.call('mnemuron_save_memory',args)).data.result.structuredContent,r);
   const before=businessSnapshot(f.core.store);
   await assert.rejects(()=>prepareTool('mnemuron_save_memory',save(),{config:{...f.gateway.config,limits:{tool_response_bytes:1024}},auth,core:client,id:1}),{code:'TOOL_RESPONSE_TOO_LARGE'});

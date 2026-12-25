@@ -22,6 +22,7 @@ test('OAuth project preview honors explicit IDs through the actual MCP and Core 
     const preview = result.data.result.structuredContent;
     assert.equal(preview.status, 'project_context_preview');
     assert.equal(preview.project.project_id, core.alpha.project_id);
+    assert.deepEqual(preview.next_action, { type: 'read_memory', tool: 'mnemuron_get_memory' });
     assert.equal(preview.read_only, true);
     for (const field of ['resume_created', 'task_scope_changed', 'context_injected']) assert.equal(preview.safety[field], false);
   }
@@ -29,6 +30,7 @@ test('OAuth project preview honors explicit IDs through the actual MCP and Core 
     const result = await f.mcp('tools/call', { name: definition.name, arguments: { project_id, query: core.alpha.project_id } }, token);
     assert.equal(result.status, 200);
     assert.equal(result.data.result.structuredContent.status, 'project_context_unavailable');
+    assert.deepEqual(result.data.result.structuredContent.next_action, { type: 'search_memory', tool: 'mnemuron_search_memories' });
     assert.equal(result.data.result.structuredContent.candidates, undefined);
   }
   for (const args of [{}, { query: ' ' }, { project_id: '' }, { project_id: null }, { project_id: core.alpha.project_id, user_id: core.other.auth.user_id }]) {
@@ -50,6 +52,10 @@ test('OAuth searches a bare synthetic marker and reads its full memory without b
   const search = await f.mcp('tools/call', { name: 'mnemuron_search_memories', arguments: { query: marker, project_id: core.alpha.project_id } }, token);
   assert.equal(search.status, 200);
   assert.deepEqual(search.data.result.structuredContent.results.map(item => item.memory_id), [memory.memory_id]);
+  const unicode = await f.mcp('tools/call', { name: 'mnemuron_search_memories', arguments: {
+    query: '　 合成🙂检索 \n', mode: 'lexical', project_id: core.alpha.project_id,
+  } }, token);
+  assert.equal(unicode.data.result.structuredContent.query, '合成🙂检索');
   const detail = await f.mcp('tools/call', { name: 'mnemuron_get_memory', arguments: { memory_id: memory.memory_id } }, token);
   assert.equal(detail.status, 200);
   assert.equal(detail.data.result.structuredContent.memory.content, memory.content);

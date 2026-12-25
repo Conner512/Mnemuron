@@ -76,7 +76,7 @@ test('audit marks a disconnected client without claiming a delivered or consumed
   let entered,release;const called=new Promise(resolve=>{entered=resolve;});
   const pending=new Promise(resolve=>{release=resolve;});
   const closed=new Promise(resolve=>f.gateway.server.once('request',(_request,response)=>response.once('close',resolve)));
-  f.gateway.core.call=async()=>{entered();await pending;return {read_only:true,query:'synthetic',effective_scope:{},results:[],retrieval:{}};};
+  f.gateway.core.call=async()=>{entered();await pending;return {read_only:true,query:'synthetic',effective_scope:{},results:[],retrieval:{requested_mode:'lexical',effective_mode:'lexical',degraded:false}};};
   const request=http.request(f.gatewayConfig.resource,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json',accept:'application/json, text/event-stream'}});
   request.on('error',()=>{});
   request.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'mnemuron_search_memories',arguments:{query:'synthetic'}}}));
@@ -94,6 +94,16 @@ test('summary audit records bounded source references, not claim text or opaque 
   assert.deepEqual(read.summary_refs,[{summary_id:'synthetic-summary',revision:2}]);
   assert.ok(!JSON.stringify(read).includes('not-for-logs'));
   assert.equal(projectAudit({schema_version:'old-schema'}),null);
+});
+
+test('audit export preserves the recorded connection kind and never invents a verified OAuth identity',()=>{
+  const event={schema_version:'web-read-audit-v1',request_id:'synthetic',time:'2040-01-01T00:00:00.000Z',
+    transport_outcome:'response_finished',read_outcome:'success'};
+  for(const kind of ['connection_pat','oauth_client_subject']) {
+    assert.equal(projectAudit({...event,connection_kind:kind}).connection_kind,kind);
+  }
+  assert.equal(projectAudit({...event,connection_kind:'unknown-kind'}).connection_kind,undefined);
+  assert.equal(projectAudit(event).connection_kind,undefined);
 });
 
 test('search audit includes conflict-only returned records and deduplicates exact references',()=>{

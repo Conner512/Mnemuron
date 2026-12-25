@@ -1,4 +1,6 @@
-const id = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value);
+import {IDENTIFIER} from './core-contract.mjs';
+
+const id = value => typeof value === 'string' && IDENTIFIER.test(value);
 const integer = value => Number.isSafeInteger(value) && value >= 0;
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const tools = new Set(['mnemuron_auth_status','mnemuron_search_memories','mnemuron_get_memory','mnemuron_get_summary','mnemuron_preview_project_context']);
@@ -39,8 +41,9 @@ export function projectAudit(event) {
     || !['response_finished','connection_closed'].includes(event.transport_outcome)
     || !['success','tool_error','not_executed'].includes(event.read_outcome)) return null;
   const result={schema_version:event.schema_version,time:event.time,request_id:event.request_id,
-    connection_kind:'oauth_client_subject',physical_device_verified:false,client_consumption_verified:false,
+    physical_device_verified:false,client_consumption_verified:false,
     transport_outcome:event.transport_outcome,read_outcome:event.read_outcome};
+  if (['oauth_client_subject','connection_pat'].includes(event.connection_kind)) result.connection_kind=event.connection_kind;
   if (digest(event.connection_id)) result.connection_id=event.connection_id;
   if (tools.has(event.tool)) result.tool=event.tool;
   for (const key of ['status','duration_ms']) if (integer(event[key])) result[key]=event[key];

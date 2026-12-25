@@ -1,5 +1,6 @@
 import { BoundaryError, fetchJson, readPrivate, CORE_SCOPES, MEMORY_WRITE_CORE_SCOPES } from "../../../shared/oauth-common.mjs";
 import {isRetrievalDegradation} from '../../../shared/retrieval-diagnostics.mjs';
+import {pathIdentifier} from './core-contract.mjs';
 // Core reports which read policy it enforces for this credential; anything else fails closed.
 export const WEB_READ_POLICIES=Object.freeze(['web-memory-visibility-v1','web-memory-active-uniform-v1']);
 
@@ -86,7 +87,7 @@ export class ReadonlyCoreClient {
       }
       case 'mnemuron_get_operation': {
         if(!this.writeBinding)throw new BoundaryError(403,'CORE_ROUTE_DENIED');
-        return this.request(`/v1/cloud-memory/operations/${encodeURIComponent(args.operation_id)}?connection_id=${this.writeBinding.connection_id}`);
+        return this.request(`/v1/cloud-memory/operations/${pathIdentifier(args.operation_id)}?connection_id=${this.writeBinding.connection_id}`);
       }
       case "mnemuron_search_memories": {
         // A new account does not inherit the legacy owner's paid model allocation.
@@ -104,7 +105,7 @@ export class ReadonlyCoreClient {
       case "mnemuron_get_memory": {
         const { memory_id, ...options } = args;
         const query = new URLSearchParams(Object.entries(options).map(([key, value]) => [key, String(value)]));
-        return this.request(`/v1/memories/${encodeURIComponent(memory_id)}?${query}`);
+        return this.request(`/v1/memories/${pathIdentifier(memory_id)}?${query}`);
       }
       case "mnemuron_preview_project_context": return this.request("/v1/project-context/preview", args);
       default: throw new BoundaryError(403, "CORE_ROUTE_DENIED");

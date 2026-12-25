@@ -10,7 +10,7 @@ import {embedder} from '../../../server/test/helpers/memory-models.mjs';
 test('WEB-MEM-04: rejected protocol envelopes never execute a core tool',async t=>{
   const core=await memoryFixture(t),f=await gatewayFixture(t,{profile:'readonly',coreFixture:core});
   const token=(await f.exchange(await f.authorize())).data.access_token;
-  let calls=0;f.gateway.core.call=async()=>{calls++;return {read_only:true,query:'synthetic',effective_scope:{},results:[],retrieval:{}};};
+  let calls=0;f.gateway.core.call=async()=>{calls++;return {read_only:true,query:'synthetic',effective_scope:{},results:[],retrieval:{requested_mode:'lexical',effective_mode:'lexical',degraded:false}};};
   for(const extra of [{unexpected:true},{params:{name:'mnemuron_search_memories',arguments:{query:'synthetic'},_meta:'invalid'}}]){
     await fetch(f.gatewayConfig.resource,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json',accept:'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'mnemuron_search_memories',arguments:{query:'synthetic'}},...extra})});
   }

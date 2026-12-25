@@ -24,7 +24,7 @@ test("MCP-05/08 full wire-response budget, protocol preflight and concurrent bac
   assert.equal((await f.mcp("tools/call", params, token, { headers: { accept: "application/json" } })).status, 406);
   assert.equal(calls, 1);
   const searchParams={name:'mnemuron_search_memories',arguments:{query:'synthetic'}};
-  const searchResult=n=>({read_only:true,query:'synthetic',effective_scope:{},retrieval:{},results:[{memory_id:'m',status:'active',content:'x'.repeat(n)}]});
+  const searchResult=n=>({read_only:true,query:'synthetic',effective_scope:{},retrieval:{requested_mode:'lexical',effective_mode:'lexical',degraded:false},results:[{memory_id:'m',status:'active',content:'x'.repeat(n)}]});
   f.gateway.core.call = async () => searchResult(5000);
   const oversized = await f.mcp("tools/call", searchParams, token);
   assert.equal(oversized.status, 200);
