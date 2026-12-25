@@ -11,8 +11,6 @@ import {MemoryEntities} from './memory-entities/store.mjs';
 import { DerivedMemory,scopeKey } from './memory-derived/store.mjs';
 import {MemoryJobs} from './memory-jobs/store.mjs';
 import {Organizer,Embedder} from './model-providers/providers.mjs';
-import {ModelError} from './model-providers/contracts.mjs';
-import {isRetrievalDegradation} from '../../shared/retrieval-diagnostics.mjs';
 import {VectorIndex} from './vector-stores/index.mjs';
 import {QdrantStore} from './vector-stores/qdrant.mjs';
 import {MemorySources} from './memory/sources.mjs';
@@ -26,22 +24,21 @@ import {assertGenerationGuards,assertProtection,protectPresentOptional} from './
 import {ProjectLifecycle} from './lifecycle/resolver.mjs';
 import { dispatchCapture } from "./capture/dispatch.mjs";
 import { redactFields, redactValue } from "./redaction.mjs";
-import { MemoryTraits, memoryTraits } from "./memory/traits.mjs";
+import { MemoryTraits, memoryTraits, storedTraits } from "./memory/traits.mjs";
 import { MemorySalience } from "./memory/salience.mjs";
 import { TunnelSettings } from "./tunnel/settings.mjs";
 import { ConfigCenter } from "./config/center.mjs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AuthenticationError, AuthorizationError, ConflictError, NotFoundError, ValidationError, isDeterministicReadError } from "./errors.mjs";
+import { AuthenticationError, AuthorizationError, ConflictError, NotFoundError, ValidationError } from "./errors.mjs";
 export { AuthenticationError, AuthorizationError, ConflictError, NotFoundError, ValidationError } from "./errors.mjs";
 import { MEMORY_TYPES as STRUCTURED_MEMORY_TYPES, memoryPayload, memoryContent, memoryType as validateMemoryType, memoryTopic, memoryIntent, memoryOperationId } from "./memory-validation.mjs";
 import { resolveMemoryScope, SCOPE_LIFECYCLE } from "./memory-scope.mjs";
-import { INDEX_VERSION, MemorySearch, lexicalScore } from "./memory-retrieval.mjs";
-import { MEMORY_SEARCH_CONTEXT } from "./memory/search-context.mjs";
-import { memorySummary, boundMemoryResponse, unicodeSlice, MEMORY_RESPONSE_BYTES } from "./memory-projection.mjs";
+import { readLexical, searchMemories } from "./memory/query.mjs";
+import { MemorySearch } from "./memory-retrieval.mjs";
+import { memorySummary, unicodeSlice, MEMORY_RESPONSE_BYTES } from "./memory-projection.mjs";
 import { readTaskContext } from './task-context-read.mjs';
 import { TASK_READ_OPTIONS, TASK_FIELD_NOTE, taskFieldAvailability } from '../../shared/task-read-contract.mjs';
-import { AUDIT_QUERY_REFS } from '../../shared/console-queries.mjs';
 import {
   RESOLVER_VERSION,
   explicitIdentifier,
@@ -85,11 +82,7 @@ import {
   PROJECT_CONTEXT_ACTIVITY_LIMIT,
   RESUME_INJECTION_PHASES,
   RESUME_DELIVERY_RECEIPT_PHASES,
-  STRUCTURED_MEMORY_RETRIEVAL_SCHEMA_VERSION,
   STRUCTURED_MEMORY_LIFECYCLE_SCHEMA_VERSION,
-  STRUCTURED_MEMORY_RETRIEVAL_CANDIDATE_LIMIT,
-  STRUCTURED_MEMORY_RETRIEVAL_RESULT_LIMIT,
-  STRUCTURED_MEMORY_STATUSES,
   textContent,
   compactText,
   boundedStrings,
@@ -103,8 +96,6 @@ import {
   canonicalItems,
   classifyCheckpointStatements,
   checkpointConfidence,
-  memoryScopeScore,
-  memoryRecencyScore,
   hashKey,
   makeApiKey,
   assertIdentifier,
@@ -1924,10 +1915,12 @@ export class MnemuronStore {
 
   /** kind, concepts and strength of a memory row (kind null and strength null when the writer gave none). */
   traitsOf(row) {
+    if (Object.hasOwn(row, "concepts_json")) return storedTraits(row);
     return this.traits && row.user_id ? this.traits.get(row.user_id, row.memory_id) : { kind: null, concepts: [], strength: null };
   }
 
   memoryFromRow(row) {
+    const sourceIds = fromJson(row.source_event_ids_json, []);
     return {
       memory_id: row.memory_id,
       content: row.content,
@@ -1942,11 +1935,11 @@ export class MnemuronStore {
       topic: row.topic || null,
       topic_key: row.topic_key || null,
       source: row.source,
-      source_event_ids: fromJson(row.source_event_ids_json, []),
+      source_event_ids: sourceIds,
       source_checkpoint_id: row.source_checkpoint_id || null,
       verification: {
         submission_identity: "authenticated",
-        content_evidence: fromJson(row.source_event_ids_json, []).length ? "source_linked" : "caller_submitted",
+        content_evidence: sourceIds.length ? "source_linked" : "caller_submitted",
         independently_fact_checked: false,
       },
       generation: {
@@ -3201,226 +3194,12 @@ export class MnemuronStore {
     return (this.consoleService.owner.user===auth.user_id?this.consoleService.owner.preferences().retrieval_mode:this.memoryConfig.memory?.retrieval?.mode)||'hybrid';
   }
 
-  async searchMemories(auth,payload) {
-    this.requireScope(auth,'memory:read');
-    if(payload?.personal_model_only!==undefined&&typeof payload.personal_model_only!=='boolean')throw new ValidationError('Invalid model allocation guard.');
-    const mode=payload?.mode || this.defaultRetrievalMode(auth);
-    if(!['lexical','hybrid','semantic'].includes(mode))throw new ValidationError('Invalid retrieval mode.');
-    if(mode==='lexical') {
-      const result=this.queryMemories(auth,payload);
-      result.retrieval={...result.retrieval,mode,requested_mode:mode,effective_mode:'lexical'};return result;
-    }
-    const ownEmbedder=this.consoleService.models.raw(auth.user_id,'embedder');
-    if(ownEmbedder||payload?.personal_model_only===true){
-      try{if(!ownEmbedder)throw new ModelError('NOT_CONFIGURED');return await this.consoleService.vector(auth.user_id).search(auth,{...payload,mode});}
-      catch(error){
-        // Lifecycle, validation and authorization outcomes are answers, not provider degradation (e.g. PROJECT_DELETED).
-        if(isDeterministicReadError(error))throw error;
-        const candidate=error.degradation_code||error.code||error.errorCode,code=isRetrievalDegradation(candidate)?candidate:'VECTOR_UNAVAILABLE';
-        if(mode==='semantic')throw Object.assign(new ModelError('SEMANTIC_UNAVAILABLE'),{degradation_code:code});
-        const result=this.queryMemories(auth,payload);result.retrieval={...result.retrieval,mode,requested_mode:mode,effective_mode:'lexical',degraded:true,fallback:'lexical',degradation_code:code};return result;
-      }
-    }
-    if(this.vectorIndex)return this.vectorIndex.search(auth,{...payload,mode});
-    const result=this.queryMemories(auth,payload);
-    if(mode==='semantic')throw Object.assign(new ModelError('SEMANTIC_UNAVAILABLE'),{degradation_code:'VECTOR_DISABLED'});
-    result.retrieval={...result.retrieval,mode,requested_mode:mode,effective_mode:'lexical',degraded:true,fallback:'lexical',degradation_code:'VECTOR_DISABLED'};return result;
+  searchMemories(auth, payload) {
+    return searchMemories(this, auth, payload);
   }
 
   queryMemories(auth, payload) {
-    this.requireScope(auth, "memory:read");
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      throw new ValidationError("Memory query must be an object.");
-    }
-    if (typeof payload.query !== "string" || !payload.query.trim()
-        || payload.query.length > 4_096) {
-      throw new ValidationError("query is required and must be at most 4096 characters.");
-    }
-    for (const key of ["project_id", "task_id", "session_id"]) {
-      if (payload[key] !== undefined) assertIdentifier(payload[key], key);
-    }
-    const workstreamIds = requestedSourceWorkstreamIds(payload);
-    const statuses = payload.statuses === undefined ? ["active"] : payload.statuses;
-    assertStringArray(statuses, "statuses", { maxItems: 3, maxLength: 32 });
-    if (!statuses.length) throw new ValidationError("statuses must not be empty.");
-    if (statuses.some((status) => !STRUCTURED_MEMORY_STATUSES.has(status))) {
-      throw new ValidationError("statuses contains an invalid memory status.");
-    }
-    const memoryTypes = payload.memory_types === undefined
-      ? [...STRUCTURED_MEMORY_TYPES]
-      : payload.memory_types;
-    assertStringArray(memoryTypes, "memory_types", { maxItems: 8, maxLength: 32 });
-    if (!memoryTypes.length) throw new ValidationError("memory_types must not be empty.");
-    if (memoryTypes.some((memoryType) => !STRUCTURED_MEMORY_TYPES.has(memoryType))) {
-      throw new ValidationError("memory_types contains an invalid memory type.");
-    }
-    if (payload.limit !== undefined
-        && (!Number.isInteger(payload.limit) || payload.limit < 1)) {
-      throw new ValidationError("limit must be a positive integer.");
-    }
-    if (payload.include_shared !== undefined && typeof payload.include_shared !== "boolean") {
-      throw new ValidationError("include_shared must be boolean.");
-    }
-    const limit = Math.min(payload.limit || 10, STRUCTURED_MEMORY_RETRIEVAL_RESULT_LIMIT);
-    const includeShared = payload.include_shared !== false;
-    const effectiveScope = resolveMemoryScope(this.db, auth.user_id, payload, { workstreamIds });
-    const selection = this.memorySearch.candidates(auth.user_id, payload.query, effectiveScope,
-      {workstreamIds, includeShared, statuses, memoryTypes, auth, searchContext: payload[MEMORY_SEARCH_CONTEXT]});
-    const rows = selection.rows,entityMatches=new Map(rows.map(row=>[row.memory_id,row._entity_match]));
-    const currentTime = Date.now();
-    const salience = this.salience.of(auth.user_id, rows.map((row) => row.memory_id), currentTime);
-    const candidates = rows
-      .map((row) => this.memoryFromRow(row))
-      .map((memory) => {
-        const lexical = lexicalScore(payload.query, memory, selection.plan);
-        const match=entityMatches.get(memory.memory_id)||{match_kind:'original_terms'};
-        if (lexical <= 0 && match.match_kind!=='alias') return null;
-        const confidence = Number.isFinite(memory.generation.confidence)
-          ? memory.generation.confidence
-          : 0.5;
-        const scope = memoryScopeScore(memory);
-        const recency = memoryRecencyScore(memory, currentTime);
-        // Strength and recent assistant reads scale the score slightly (memory/salience.mjs).
-        const weight = salience.get(memory.memory_id);
-        const score = Number(((
-          lexical * 0.72
-          + confidence * 0.12
-          + scope * 0.1
-          + recency * 0.06
-        ) * weight.factor).toFixed(6));
-        return {
-          ...memory,
-          ranking: {
-            score,
-            lexical_score: Number(lexical.toFixed(6)),
-            ...match,
-            confidence_score: Number(confidence.toFixed(6)),
-            scope_score: Number(scope.toFixed(6)),
-            recency_score: Number(recency.toFixed(6)),
-            strength_score: weight.strength_term,
-            read_score: weight.read_term,
-            method: "literal-fts-scope-confidence-recency-salience-v0.3",
-          },
-        };
-      })
-      .filter(Boolean)
-      .sort((left, right) =>
-        ({raw_query:0,original_terms:1,alias:2}[left.ranking.match_kind]-{raw_query:0,original_terms:1,alias:2}[right.ranking.match_kind])
-        || right.ranking.score - left.ranking.score
-        || right.updated_at.localeCompare(left.updated_at)
-        || left.memory_id.localeCompare(right.memory_id));
-    const topicGroups = new Map();
-    for (const memory of candidates.filter((candidate) =>
-      candidate.status === "active" && candidate.topic_key && candidate.workstream_id)) {
-      const key = [memory.project_id, memory.task_id, memory.memory_type, memory.topic_key]
-        .map((value) => value || "").join("\u0000");
-      const group = topicGroups.get(key) || [];
-      group.push(memory);
-      topicGroups.set(key, group);
-    }
-    const potentialConflicts = [...topicGroups.entries()].flatMap(([key, group]) => {
-      const contents = new Set(group.map((memory) => normalize(memory.content)));
-      const workstreams = new Set(group.map((memory) => memory.workstream_id));
-      if (contents.size < 2 || workstreams.size < 2) return [];
-      return [{
-        conflict_id: `memory-divergence:${createHash("sha256").update(key).digest("hex").slice(0, 24)}`,
-        classification: "potential_conflict",
-        memory_type: group[0].memory_type,
-        topic: group[0].topic,
-        topic_key: group[0].topic_key,
-        memory_ids: group.map((memory) => memory.memory_id),
-        workstream_ids: [...workstreams].sort(),
-        variants: group.map((memory) => ({
-          memory_id: memory.memory_id,
-          ...memorySummary({content:memory.content}, 600),
-          status: memory.status,
-          workstream_id: memory.workstream_id,
-          source_event_ids: memory.source_event_ids,
-          source_checkpoint_id: memory.source_checkpoint_id,
-          provenance: memory.provenance,
-        })),
-        source_preserved: true,
-        automatic_resolution_performed: false,
-      }];
-    });
-    const task = payload.task_id && !isWebReader(auth)
-      ? this.listTasks(auth.user_id).find((candidate) => candidate.task_id === payload.task_id)
-      : null;
-    const result = {
-      schema_version: STRUCTURED_MEMORY_RETRIEVAL_SCHEMA_VERSION,
-      read_only: true,
-      effective_scope: effectiveScope,
-      query: payload.query.trim(),
-      filters: {
-        project_id: payload.project_id || null,
-        task_id: payload.task_id || null,
-        source_workstream_ids: workstreamIds || [],
-        session_id: payload.session_id || null,
-        memory_types: memoryTypes,
-        statuses,
-        include_shared: includeShared,
-      },
-      results: candidates.slice(0, limit).map(memory => memorySummary(memory)),
-      retrieval: {
-        engine: 'sqlite_fts5', index_version: INDEX_VERSION, coverage: 'authorized_scope',
-        relevance_policy:'query-relevance-v1', alias_expanded:selection.plan.expanded,
-        alias_ambiguous:selection.plan.ambiguous, alias_source_truncated:selection.plan.source_truncated,
-        execution_complete: true, degraded: false, candidate_limit: 500,
-        aliases:selection.aliases,
-        candidate_truncated: selection.truncated, result_truncated: candidates.length > limit,
-        conflict_truncated: selection.truncated || potentialConflicts.length > 20,
-        conflict_coverage: 'ranked_candidates_only', total_matching_count: null,
-      },
-      result_count: Math.min(candidates.length, limit),
-      matched_candidate_count: candidates.length,
-      candidate_limit: STRUCTURED_MEMORY_RETRIEVAL_CANDIDATE_LIMIT,
-      result_limit: limit,
-      truncated: candidates.length > limit,
-      conflict_presentation: {
-        potential_conflicts: potentialConflicts.slice(0, 20),
-        recorded_task_conflicts: boundedStrings(task?.conflicts || [], {
-          limit: 20,
-          textLimit: 600,
-        }),
-        unscoped_differences_classified_as_conflicts: false,
-        automatic_merge_performed: false,
-        automatic_resolution_performed: false,
-      },
-      safety: {
-        resume_created: false,
-        task_scope_changed: false,
-        context_injected: false,
-        canonical_task_state_overwritten: false,
-        memory_lifecycle_changed: false,
-      },
-    };
-    boundMemoryResponse(result);
-    if(isWebReader(auth)) {
-      result.effective_scope={project_id:payload.project_id || null,task_id:payload.task_id || null,
-        session_id:payload.session_id || null,source_workstream_ids:workstreamIds || []};
-      result.results=result.results.map(memory=>this.webVisibility.project(auth,memory));
-      result.conflict_presentation.potential_conflicts=result.conflict_presentation.potential_conflicts.map(conflict=>({
-        classification:conflict.classification,memory_type:conflict.memory_type,memory_ids:conflict.memory_ids,
-        variants:conflict.variants.map(memory=>this.webVisibility.project(auth,memory)),automatic_resolution_performed:false,
-      }));
-      result.visibility_policy=webReadPolicy(auth);
-    }
-    this.audit({
-      auth,
-      action: "memory.query",
-      targetType: "memory",
-      metadata: {
-        result_count: result.result_count,
-        matched_candidate_count: result.matched_candidate_count,
-        potential_conflict_count: potentialConflicts.length,
-        // IDs this lexical query returned (bounded). Under semantic/hybrid search this is one subquery, not the
-        // final delivered result set, and several rows may belong to one user search. No query text is recorded.
-        result_refs_kind: "lexical_subquery",
-        result_refs: result.results.slice(0, AUDIT_QUERY_REFS).map((memory) => memory.memory_id),
-        result_refs_truncated: result.results.length > AUDIT_QUERY_REFS,
-      },
-    });
-    return result;
+    return readLexical(this, auth, payload).result;
   }
 
   memoryDetail(auth, memoryId, payload = {}) {

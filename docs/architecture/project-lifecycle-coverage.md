@@ -1,5 +1,12 @@
 # Project lifecycle: read/write coverage inventory
 
+## Memory retrieval and conflict reads
+
+- `memory/query.mjs` validates the request and resolves the owner's live scope. Vector preflight, post-wait reads and fallback use the same normalized workstream selection. A preflight never emits result references.
+- `memory-retrieval.mjs` applies owner, lifecycle, Web visibility and library filters inside the ranked SQL window. The second read of `memories` joins only row IDs from that bounded window within the same statement. It loads the selected records and same-owner traits. The candidate limit and truncation probe remain unchanged.
+- `memory/query-results.mjs` reads the selected task's conflict list by owner and task ID with a live-project predicate. Web credentials skip that read. Conflict variants derive from already authorized candidates. The final Web projection excludes workstream provenance.
+- `vector-stores/ranking.mjs` combines current, checked hits and the post-wait lexical result. It uses the existing salience and Web projection helpers and introduces no direct SQL. See `server/test/memory-query-workflow.test.mjs` for workstream, provider, retraction, budget and audit cases.
+
 ## Memory review workbench additions
 
 `console/memory-review.mjs` owns three additive, owner-keyed review metadata tables:

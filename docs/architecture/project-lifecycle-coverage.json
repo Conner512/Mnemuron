@@ -557,7 +557,7 @@
   },
   "server/lib/memory-retrieval.mjs": {
    "memories": {
-    "read": 10,
+    "read": 11,
     "write": 0
    }
   },
@@ -612,6 +612,9 @@
     "read": 1,
     "write": 1
    }
+  },
+  "server/lib/memory/query-results.mjs": {
+   "tasks": {"read": 1, "write": 0}
   },
   "server/lib/memory/search-context.mjs": {
    "memories": {

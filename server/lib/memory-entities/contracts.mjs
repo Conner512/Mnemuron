@@ -1,5 +1,5 @@
 import {ValidationError} from '../errors.mjs';
-import {normalizeSearch} from '../memory-retrieval.mjs';
+import {normalizeSearch} from '../search-query.mjs';
 export const ENTITY_LIMITS=Object.freeze({batch:10,names:1000,terms:64,candidates:500,queue:5000,objects:8,aliases:8});
 export function entityName(value){
   if(typeof value!=='string')throw new ValidationError('An object name is required.','INVALID_ENTITY_NAME');

@@ -20,14 +20,19 @@ Automatic Structured Memory v0.1 creates conservative, source-backed facts. This
 
 `POST /v1/memories/query` accepts a required text query plus optional Project, Task, source Workstream, Session, type, lifecycle-status, shared-scope, and result-limit filters.
 
-The server reads at most 500 recent candidates and returns at most 20 results. Ranking is deterministic and reports its components:
+A single `workstream_id` and a one-entry `source_workstream_ids` select the same branch. List entries are trimmed and deduplicated. Supplying both forms requires agreement or the request fails with `SCOPE_MISMATCH`. Shared rows remain eligible unless `include_shared` is false. The result limit must be a positive integer. It defaults to 10 and is capped at 20.
 
-1. lexical match, including normalized text and bounded Chinese-character/bigram overlap;
-2. stored confidence;
-3. scope specificity;
-4. recency over a one-year horizon.
+All modes validate authorization, lifecycle, filters and the public query budget before any embedding request. The lexical path ranks up to 500 candidates by relevance within the eligible scope. The SQL window reads one extra match to detect truncation. A match can be old and still rank first. The response reports the match tier and these scoring components.
 
-The response is capped at the existing 128 KiB read-preview boundary. It is read-only with respect to Resume, Task Scope, injected context, Canonical Task, and Memory lifecycle. A `memory.query` audit event is retained.
+1. Lexical match on normalized text, including Chinese character and bigram overlap.
+2. Stored confidence.
+3. Scope specificity.
+4. Recency.
+5. A bounded adjustment for strength and recent assistant reads.
+
+Hybrid and semantic requests check the current scope and document revisions after the remote wait. They use a fresh lexical subquery and its subject evidence. Hybrid fuses lexical and qualifying semantic ranks. A provider failure can return a fresh lexical result with explicit degradation for hybrid, or `SEMANTIC_UNAVAILABLE` for semantic. Local `SEARCH_RETRYABLE`, `SEARCH_UNAVAILABLE` and scope errors retain their original status.
+
+The 128 KiB read-preview budget includes mode and fallback metadata. Truncation reasons survive fusion. The query never changes Resume, Task Scope, injected context, Canonical Task or Memory lifecycle state. The `memory.query` audit identifies the lexical subquery and excludes query text. Its references can differ from the final fused list.
 
 Body, topic and concept keywords use the same token boundaries and relevance checks. Hybrid and semantic candidates preserve explicitly recognized project/task subjects, including accepted aliases and validated entity associations; a high vector score alone does not waive those subject constraints.
 

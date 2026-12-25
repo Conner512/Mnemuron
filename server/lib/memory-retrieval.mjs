@@ -1,13 +1,15 @@
+import { STRUCTURED_MEMORY_RETRIEVAL_CANDIDATE_LIMIT as CANDIDATE_LIMIT } from './store/helpers.mjs';
 import { ValidationError } from './errors.mjs';
 import { memoryScopeSql, SCOPE_LIFECYCLE } from './memory-scope.mjs';
 import {webMemorySql,isWebReader} from './memory/web-visibility.mjs';
 import {memorySearchFilterSql} from './memory/search-context.mjs';
+import {storedTraits} from './memory/traits.mjs';
 
 // Keywords (memory_traits.concepts_json) are indexed with the body and topic. That needs no version change: a memory
 // without keywords keeps its v3 document, and validate() rebuilds on open when any stored document differs.
 export const INDEX_VERSION = 'memory-search-v3';
 export {normalizeSearch,searchTokens,lexicalScore} from './search-query.mjs';
-import {normalizeSearch,normalizeConcept,searchTokens,lexicalScore,memorySearchText,queryTokens,containsTerm,declaredAliases,makeQueryPlan,aliasSubjectMatches,wordVariants} from './search-query.mjs';
+import {MATCH_PRIORITY,normalizeSearch,normalizeConcept,searchTokens,lexicalScore,memorySearchText,queryTokens,containsTerm,declaredAliases,makeQueryPlan,aliasSubjectMatches,wordVariants} from './search-query.mjs';
 const encode = token => 't' + Buffer.from(token).toString('hex');
 const indexText = text => searchTokens(text).map(encode).join(' ');
 // SQL for a memory's indexed text (see memorySearchText): body, topic and space-joined keywords.
@@ -168,34 +170,73 @@ export class MemorySearch {
     }
     return plan;
   }
+  assertSearchable(query, options) {
+    if (options.searchContext?.documentSimilarity) return;
+    if (this.status().state !== 'ready') throw searchUnavailable();
+    if (searchTokens(query).length > 64) throw new ValidationError('Query exceeds the 64 search-term budget.', 'QUERY_TOO_COMPLEX');
+  }
   candidates(userId, query, scope, options) {
     // A save-time similarity probe uses the full bounded document as vector input. It still
     // passes the Store's normal query/scope/authorization validation but needs no lexical candidates.
     if(options.searchContext?.documentSimilarity)return {rows:[],truncated:false,plan:makeQueryPlan(query)};
-    if (this.status().state!=='ready') throw searchUnavailable();
-    if(searchTokens(query).length>64) throw new ValidationError('Query exceeds the 64 search-term budget.','QUERY_TOO_COMPLEX');
+    this.assertSearchable(query, options);
     const filter=memoryScopeSql(scope,options),library=memorySearchFilterSql(options.searchContext?.filter);
     try {
       let plan;
       // Alias expansion is optional evidence: a bad alias row must not disable the whole index.
       try{plan=this.plan(userId,query,scope,options);}catch(error){if(transientSql(error))throw error;plan=makeQueryPlan(query,[],true);}
-      let tokens=[...new Set(plan.queries.flatMap(q=>queryTokens(q).length?queryTokens(q):searchTokens(q)))];
-      if(tokens.length>256){plan=makeQueryPlan(query,[],true);tokens=queryTokens(query).length?queryTokens(query):searchTokens(query);}
+      const terms = q => {
+        const words = queryTokens(q);
+        return words.length ? words : searchTokens(q);
+      };
+      let tokens = [...new Set(plan.queries.flatMap(terms))];
+      if (tokens.length > 256) {
+        plan = makeQueryPlan(query, [], true);
+        tokens = terms(query);
+      }
       if(!tokens.length)return {rows:[],truncated:false,plan};
       const variants=[...new Set(tokens.flatMap(wordVariants))];if(variants.length<=512)tokens=variants;
       const json=JSON.stringify(plan);
-      const rows=this.db.prepare(`SELECT m.*,${conceptsSql('m')} AS concepts_text,memory_search_relevance(m.content,m.topic,${conceptsSql('m')},?) AS search_relevance FROM memory_search_fts
-        JOIN memory_search_docs d ON d.doc_id=memory_search_fts.rowid JOIN memories m USING(memory_id)
-        WHERE memory_search_fts MATCH ? AND m.user_id=? AND ${filter.sql} AND ${webMemorySql(options.auth)} AND ${library.sql}
-        AND m.status IN (${options.statuses.map(()=>'?').join(',')}) AND m.memory_type IN (${options.memoryTypes.map(()=>'?').join(',')})
-        AND search_relevance>0
-        ORDER BY search_relevance DESC, memory_search_fts.rank, coalesce(m.updated_at,m.created_at) DESC,m.memory_id LIMIT 501`
+      // Rank only row IDs and scores. Scores are nonnegative, so removing zeroes AFTER
+      // the ordered window cannot displace a match. Materializing the bounded window
+      // keeps SQLite from evaluating the scoring function in both WHERE and ORDER BY.
+      const rows=this.db.prepare(`WITH ranked AS MATERIALIZED (
+          SELECT m.rowid AS record_id,
+            memory_search_relevance(m.content,m.topic,${conceptsSql('m')},?) AS search_relevance
+          FROM memory_search_fts
+          JOIN memory_search_docs d ON d.doc_id=memory_search_fts.rowid JOIN memories m USING(memory_id)
+          WHERE memory_search_fts MATCH ? AND m.user_id=? AND ${filter.sql} AND ${webMemorySql(options.auth)} AND ${library.sql}
+            AND m.status IN (${options.statuses.map(()=>'?').join(',')}) AND m.memory_type IN (${options.memoryTypes.map(()=>'?').join(',')})
+          ORDER BY search_relevance DESC, memory_search_fts.rank, coalesce(m.updated_at,m.created_at) DESC,m.memory_id
+          LIMIT ${CANDIDATE_LIMIT + 1}
+        )
+        SELECT m.*, traits.kind, traits.concepts_json, traits.strength, ranked.search_relevance
+        FROM ranked JOIN memories m ON m.rowid=ranked.record_id
+        LEFT JOIN memory_traits traits ON traits.user_id=m.user_id AND traits.memory_id=m.memory_id
+        WHERE ranked.search_relevance>0`
       ).all(json,tokens.map(token=>'"'+encode(token)+'"').join(' OR '),userId,...filter.params,...library.params,...options.statuses,...options.memoryTypes);
       const expansion=this.entities?.expand(options.auth||{user_id:userId},query,scope,options);
-      const matches=new Map(rows.map(row=>[row.memory_id,{row,kind:originalMatchKind(query,row)||'alias'}]));
-      for(const [id,match] of expansion?.matches||[])if(!matches.has(id)&&aliasSubjectMatches(query,match.explanation.matched_name,match.row))matches.set(id,{row:match.row,kind:'alias',explanation:match.explanation});
-      const priority={raw_query:0,original_terms:1,alias:2},ordered=[...matches.values()].sort((a,b)=>priority[a.kind]-priority[b.kind]||lexicalScore(query,b.row,plan)-lexicalScore(query,a.row,plan)||String(b.row.updated_at||b.row.created_at).localeCompare(String(a.row.updated_at||a.row.created_at))||a.row.memory_id.localeCompare(b.row.memory_id));
-      return {plan,rows:ordered.slice(0,500).map(x=>({...x.row,_entity_match:{match_kind:x.kind,...(x.explanation?{alias:x.explanation}:{})}})),truncated:rows.length>500||ordered.length>500||expansion?.truncated===true,
+      // Reuse the score during sorting. With no expansion a positive score can only
+      // be an original match. Expanded rows still need a separate original-query check.
+      const matches = new Map();
+      for (const row of rows) {
+        const kind = row.search_relevance === 1 ? 'raw_query'
+          : plan.expanded ? originalMatchKind(query, { ...row, ...storedTraits(row) }) || 'alias'
+          : 'original_terms';
+        matches.set(row.memory_id, { row, kind, score: row.search_relevance });
+      }
+      for (const [id, match] of expansion?.matches || []) {
+        if (matches.has(id) || !aliasSubjectMatches(query, match.explanation.matched_name, match.row)) continue;
+        matches.set(id, { row: match.row, kind: 'alias', explanation: match.explanation, score: lexicalScore(query, match.row, plan) });
+      }
+      const ordered = [...matches.values()].sort((a, b) =>
+        MATCH_PRIORITY[a.kind] - MATCH_PRIORITY[b.kind] || b.score - a.score
+        || String(b.row.updated_at || b.row.created_at).localeCompare(String(a.row.updated_at || a.row.created_at))
+        || a.row.memory_id.localeCompare(b.row.memory_id));
+      return { plan, rows: ordered.slice(0, CANDIDATE_LIMIT).map(({ row, kind, explanation }) => ({
+          ...row, _entity_match: { match_kind: kind, ...(explanation ? { alias: explanation } : {}) },
+        })),
+        truncated: ordered.length > CANDIDATE_LIMIT || expansion?.truncated === true,
         aliases:{expanded:!!expansion?.matches.size,truncated:expansion?.truncated===true,ambiguous:expansion?.ambiguous===true,ambiguity_complete:expansion?.ambiguity_complete!==false},dependency_token:expansion?.dependency_token||null};
     } catch(error) { if(transientSql(error))throw searchBusy();if(error?.errorCode==='ENTITY_PROOF_INVALID'||error?.errorCode?.startsWith('PROJECT_'))throw error;this.state='unavailable'; throw searchUnavailable(); }
   }

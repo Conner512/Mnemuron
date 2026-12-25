@@ -64,7 +64,7 @@ export class MemoryTraits {
   /** Stored traits merged over defaults; never null. */
   get(userId, memoryId) {
     const row = this.db.prepare("SELECT kind, concepts_json, strength FROM memory_traits WHERE user_id = ? AND memory_id = ?").get(userId, memoryId);
-    return view(row);
+    return storedTraits(row);
   }
   /** Merge the given traits into a memory's stored traits (absent fields keep their stored value). */
   set(userId, memoryId, traits, at = new Date().toISOString()) {
@@ -115,7 +115,7 @@ export class MemoryTraits {
   }
 }
 
-function view(row) {
+export function storedTraits(row) {
   let concepts = [];
   try { concepts = row ? JSON.parse(row.concepts_json) : []; } catch { concepts = []; }
   return { kind: row?.kind || null, concepts: Array.isArray(concepts) ? concepts : [], strength: row?.strength ?? null };

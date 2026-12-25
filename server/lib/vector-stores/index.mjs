@@ -1,16 +1,14 @@
-import {semanticPolicy,acceptsSemanticScore,querySubjectsMatch,memorySearchText,makeQueryPlan} from '../search-query.mjs';
-import {MEMORY_SEARCH_CONTEXT,memorySearchFilterSql} from '../memory/search-context.mjs';
+import {semanticPolicy} from '../search-query.mjs';
+import {prepareMemoryQuery,readLexical,vectorFallback} from '../memory/query.mjs';
+import {memorySearchFilterSql} from '../memory/search-context.mjs';
 import {randomUUID} from 'node:crypto';
 import {digest,fail,integer} from '../model-providers/contracts.mjs';
 import {memoryScopeSql,resolveMemoryScope} from '../memory-scope.mjs';
-import {memorySummary,boundMemoryResponse} from '../memory-projection.mjs';
+import {rankVectorResults, SEMANTIC_CANDIDATE_LIMIT} from './ranking.mjs';
 import {scopeKey} from '../memory-derived/store.mjs';
-import {normalizeSearch,searchTokens,lexicalScore,originalMatchKind} from '../memory-retrieval.mjs';
 import {isWebReader,webMemorySql} from '../memory/web-visibility.mjs';
 import {protectTables,assertProtection} from '../lifecycle/protection.mjs';
-import {isDeterministicReadError} from '../errors.mjs';
 import {MEMORY_TYPES} from '../memory-validation.mjs';
-import {isRetrievalDegradation} from '../../../shared/retrieval-diagnostics.mjs';
 import {documentChunks,documentBatches} from './chunks.mjs';
 export {splitDocument} from './chunks.mjs';
 
@@ -314,19 +312,21 @@ export class VectorIndex {
   }
   async search(auth,payload){if(this.ownerId&&this.ownerId!==auth.user_id)fail('INVALID_OWNER');
     this.store.requireScope(auth,'memory:read');
-    const searchContext=payload[MEMORY_SEARCH_CONTEXT];
-    const mode=payload.mode || 'hybrid';if(!['lexical','hybrid','semantic'].includes(mode))fail('INVALID_RETRIEVAL_MODE');
-    if(mode==='lexical')return this.store.queryMemories(auth,payload);
-    // Existing validation and exact scope resolution remain authoritative.
-    let lexical=this.store.queryMemories(auth,{...payload,limit:Math.min(payload.limit || 10,20)});
-    let scope=resolveMemoryScope(this.db,auth.user_id,payload);const limit=lexical.result_limit;
-    // Public memory_type filters need the same pre-window document restriction as Console traits.
-    // An explicit selection of all types is equivalent to the default and needs no extra allowlist.
-    const memoryTypes=payload.memory_types&&new Set(payload.memory_types).size<MEMORY_TYPES.size?payload.memory_types:undefined;
+    const mode = payload?.mode ?? 'hybrid';
+    if (!['lexical', 'hybrid', 'semantic'].includes(mode)) fail('INVALID_RETRIEVAL_MODE');
+    if (mode === 'lexical') return this.store.queryMemories(auth, payload);
+
+    // Validate before query egress, but do not rank, render or audit a result that would
+    // have to be discarded after the network wait. Never send an unvalidated limit.
+    const { effectiveScope, limit, options } = prepareMemoryQuery(this.store, auth, payload);
+    this.store.memorySearch.assertSearchable(payload.query, options);
+    const { searchContext, workstreamIds } = options;
+    const memoryTypes = new Set(options.memoryTypes).size < MEMORY_TYPES.size ? options.memoryTypes : undefined;
+    let scope = effectiveScope;
     try{
       const snapshot=this.snapshot(),e=this.embedders.get(snapshot.profile);if(!e)fail('NOT_CONFIGURED');
       const relevance=semanticPolicy(this.store.memoryConfig.memory?.retrieval,e.profile);if(!relevance)fail('RELEVANCE_NOT_CONFIGURED');
-      let scopeSql=memoryScopeSql(scope,{workstreamIds:payload.source_workstream_ids || (payload.workstream_id?[payload.workstream_id]:null),includeShared:payload.include_shared!==false}),library=memorySearchFilterSql(searchContext?.filter,{memoryTypes});
+      let scopeSql=memoryScopeSql(scope, options),library=memorySearchFilterSql(searchContext?.filter,{memoryTypes});
       const assertWebIndexFresh=()=>{
         if(!isWebReader(auth))return;
         const documents=this.db.prepare(`SELECT m.memory_id,d.revision,d.state_hash,d.scope_key,d.state FROM memories m
@@ -348,20 +348,21 @@ export class VectorIndex {
         filter.must.push({key:'document',match:{any:documents.map(row=>surrogate([auth.user_id,row.memory_id]))}});
       }
       const {vectors}=await this.embed(e,[payload.query],'query',{userId:auth.user_id});
-      const semantic=[],semanticScores=new Map(),excludedIds=new Set(),excludedDocs=new Set(),allowedScopes=new Set(scopes.map(row=>surrogate(scopeKey(row))));
-      let hits=[],currentHits=new Map(),rejected=0,candidateWindowFull=false;
+      const excludedIds = new Set(), excludedDocs = new Set();
+      const allowedScopes = new Set(scopes.map(row => surrogate(scopeKey(row))));
+      let hits = [], currentHits = new Map(), candidateWindowFull = false;
       // A late/uncertain remote write can leave an unmapped active point ahead of its document's current build.
       // Retry the grouped lookup with exact exclusions, reusing this query vector and every private filter. A
       // backend that keeps returning excluded/stale candidates fails explicitly instead of producing false emptiness.
       for(let attempt=0;attempt<VECTOR_GROUP_QUERY_ATTEMPTS;attempt++){
         const exclusions=[...(filter.must_not||[]),...(excludedIds.size?[{has_id:[...excludedIds]}]:[]),
           ...(excludedDocs.size?[{key:'document',match:{any:[...excludedDocs]}}]:[])];
-        hits=scopes.length?await this.backend.search(snapshot.collection_name,vectors[0],{...filter,...(exclusions.length?{must_not:exclusions}:{})},100):[];
-        candidateWindowFull ||= hits.length>=100;
+        hits=scopes.length?await this.backend.search(snapshot.collection_name,vectors[0],{...filter,...(exclusions.length?{must_not:exclusions}:{})},SEMANTIC_CANDIDATE_LIMIT):[];
+        candidateWindowFull ||= hits.length >= SEMANTIC_CANDIDATE_LIMIT;
         // Re-resolve after every network wait. Lifecycle/permission changes are authoritative, not a reason to
         // serve an earlier cached candidate or to widen the backend's original owner/scope/document filters.
-        scope=resolveMemoryScope(this.db,auth.user_id,payload);
-        scopeSql=memoryScopeSql(scope,{workstreamIds:payload.source_workstream_ids || (payload.workstream_id?[payload.workstream_id]:null),includeShared:payload.include_shared!==false});
+        scope=resolveMemoryScope(this.db,auth.user_id,payload,{workstreamIds});
+        scopeSql=memoryScopeSql(scope, options);
         library=memorySearchFilterSql(searchContext?.filter,{memoryTypes});assertWebIndexFresh();currentHits=new Map();
         const before=excludedIds.size+excludedDocs.size;let stale=false;
         for(const hit of hits){
@@ -370,10 +371,12 @@ export class VectorIndex {
           const point=this.db.prepare('SELECT * FROM memory_vector_points WHERE point_id=? AND generation=? AND user_id=?').get(String(hit.id),snapshot.generation,auth.user_id);
           if(!point){excludedIds.add(String(hit.id));stale=true;continue;}
           const indexed=this.db.prepare("SELECT * FROM memory_vector_documents WHERE generation=? AND user_id=? AND memory_id=? AND state='indexed'").get(snapshot.generation,auth.user_id,point.memory_id);
-          const row=this.db.prepare(`SELECT m.* FROM memories m WHERE m.user_id=? AND m.memory_id=? AND m.status='active' AND ${scopeSql.sql} AND ${library.sql}`).get(auth.user_id,point.memory_id,...scopeSql.params,...library.params);
+          const row=this.db.prepare(`SELECT m.*, traits.kind, traits.concepts_json, traits.strength FROM memories m
+            LEFT JOIN memory_traits traits ON traits.user_id=m.user_id AND traits.memory_id=m.memory_id
+            WHERE m.user_id=? AND m.memory_id=? AND m.status='active' AND ${scopeSql.sql} AND ${library.sql}`).get(auth.user_id,point.memory_id,...scopeSql.params,...library.params);
           const source=row&&this.store.derivedMemory.currentSource(auth.user_id,point.memory_id);
           if(!indexed||indexed.revision!==point.revision||!row||!this.store.webVisibility.visible(auth,row.memory_id)
-            ||payload.statuses&&!payload.statuses.includes(row.status)||payload.memory_types&&!payload.memory_types.includes(row.memory_type)
+            ||!options.statuses.includes(row.status)||!options.memoryTypes.includes(row.memory_type)
             ||!source||source.revision!==point.revision||indexed.state_hash!==source.state_hash||indexed.scope_key!==source.scope_key||indexed.content_hash!==digest(source.content)){
             excludedDocs.add(surrogate([auth.user_id,point.memory_id]));stale=true;continue;
           }
@@ -384,60 +387,19 @@ export class VectorIndex {
         if(!stale)break;
         if(attempt===VECTOR_GROUP_QUERY_ATTEMPTS-1||excludedIds.size+excludedDocs.size===before)fail('VECTOR_STALE');
       }
-      // Network waits may outlive a privacy change; rebuild lexical results and conflicts now.
-      lexical=this.store.queryMemories(auth,{...payload,limit});
-      const plan=searchContext?.documentSimilarity?makeQueryPlan(payload.query):this.store.memorySearch.plan(auth.user_id,payload.query,scope,{auth,searchContext,
-        workstreamIds:payload.source_workstream_ids||(payload.workstream_id?[payload.workstream_id]:null),includeShared:payload.include_shared!==false,
-        statuses:payload.statuses||['active'],memoryTypes:payload.memory_types||['fact','goal','constraint','decision','completed','blocker','remaining','next_step']});
-      // Filter absolute model scores BEFORE rank fusion; the first neighbour may itself
-      // be unrelated. Sort before dedup so a many-chunk record contributes only its best hit.
-      const scoreOrder=hit=>Number.isFinite(hit.score)?(relevance.direction==='maximum'?-hit.score:hit.score):-Infinity;
-      const qualified=[...hits].sort((a,b)=>scoreOrder(b)-scoreOrder(a));
-      for(const hit of qualified){
-        const current=currentHits.get(String(hit.id));if(!current)continue;const {row,source}=current;
-        // Counts, too, are scoped: hidden/foreign/stale hits never affect returned diagnostics.
-        const searchable=memorySearchText({...source,concepts:this.store.traits.get(auth.user_id,source.memory_id).concepts});
-        if(!acceptsSemanticScore(hit.score,relevance)||!querySubjectsMatch(plan,searchable)||(plan.authority_ids&&!plan.authority_ids.includes(source.memory_id))){rejected++;continue;}
-        if(!semantic.some(m=>m.memory_id===row.memory_id)) {
-          semanticScores.set(row.memory_id,hit.score);
-          const memory=memorySummary(this.store.memoryFromRow(row));semantic.push(isWebReader(auth)?this.store.webVisibility.project(auth,memory):memory);
-        }
-      }
-      const ranked=new Map(),add=(items,method)=>items.forEach((item,index)=>{const old=ranked.get(item.memory_id) || {item,rrf:0,methods:[]};old.rrf+=1/(60+index+1);old.methods.push(method);ranked.set(item.memory_id,old);});
-      if(mode==='hybrid')add(lexical.results,'lexical');add(semantic,'semantic');
-      const query=normalizeSearch(payload.query.trim());
-      for(const r of ranked.values()){
-        // Evaluate the full original query, never the expansion or the truncated preview. Preserve
-        // proven alias explanations even when the same record also appears among semantic hits.
-        const source=this.store.derivedMemory.currentSource(auth.user_id,r.item.memory_id),text=source&&normalizeSearch(`${source.content}\n${source.topic||''}`);
-        r.kind=source&&originalMatchKind(payload.query,{...source,concepts:this.store.traits.get(auth.user_id,r.item.memory_id).concepts})|| (r.item.ranking?.match_kind==='alias'?'alias':'semantic');
-      }
-      // Within a match tier the fused score is scaled by strength and recent assistant reads (memory/salience.mjs).
-      const salience=this.store.salience.of(auth.user_id,[...ranked.keys()]);
-      for(const r of ranked.values()){r.salience=salience.get(r.item.memory_id);r.score=r.rrf*r.salience.factor;}
-      const priority={raw_query:0,original_terms:1,alias:2,semantic:3};
-      // Save-time duplicate hints ask for the nearest documents. Applying the general search's salience
-      // before their small result window can displace a true duplicate with a popular, less similar record.
-      const similarity=mode==='semantic'&&searchContext?.documentSimilarity;
-      const compare=(a,b)=>similarity?scoreOrder({score:semanticScores.get(b.item.memory_id)})-scoreOrder({score:semanticScores.get(a.item.memory_id)}):
-        (mode==='semantic'?Number(b.kind==='raw_query')-Number(a.kind==='raw_query'):priority[a.kind]-priority[b.kind])||b.score-a.score;
-      const result=[...ranked.values()].sort((a,b)=>compare(a,b)||a.item.memory_id.localeCompare(b.item.memory_id)).slice(0,limit)
-        .map(r=>({...r.item,ranking:{...r.item.ranking,method:similarity?'semantic-score-v1':'rrf-salience-v2',score:similarity?semanticScores.get(r.item.memory_id):r.score,rrf_score:r.rrf,strength_score:r.salience.strength_term,read_score:r.salience.read_term,match_kind:r.kind,matched_by:r.methods,...(semanticScores.has(r.item.memory_id)?{semantic_score:semanticScores.get(r.item.memory_id)}:{})}}));
-      lexical.results=result;lexical.result_count=result.length;lexical.retrieval={...lexical.retrieval,engine:'memory-hybrid-v1',mode,requested_mode:mode,effective_mode:mode,degraded:false,profile:snapshot.profile,generation:snapshot.generation,semantic_candidates:semantic.length,semantic_rejected:rejected,semantic_threshold:relevance.threshold,semantic_threshold_direction:relevance.direction,semantic_distance:relevance.distance,semantic_normalization:e.profile.normalization,relevance_policy:'query-relevance-v1',alias_expanded:plan.expanded,alias_ambiguous:plan.ambiguous,alias_source_truncated:plan.source_truncated};
-      // A full backend document window is a bound, not proof that there are no further current candidates. Keep
-      // this visible even when hydration rejected stale points and the final result contains fewer than `limit`.
-      lexical.retrieval.semantic_candidate_limit=100;
-      lexical.retrieval.semantic_candidates_truncated=candidateWindowFull;
-      lexical.retrieval.result_truncated ||= ranked.size>limit||candidateWindowFull;
-      boundMemoryResponse(lexical);return lexical;
+      // A fresh plan, including current subject proofs, must govern both candidate sets.
+      const { result: lexical, plan: lexicalPlan } = readLexical(this.store, auth, payload);
+      // Optional lexical expansion can fall back to literal search. Semantic search still
+      // needs the original subject guards if planning failed or exceeded its token budget.
+      const plan = lexicalPlan.source_truncated && !searchContext?.documentSimilarity
+        ? this.store.memorySearch.plan(auth.user_id, payload.query, scope, options) : lexicalPlan;
+      return rankVectorResults(this.store, auth, {
+        mode, query: payload.query, limit, documentSimilarity: searchContext?.documentSimilarity,
+        lexical, plan, hits, currentHits, candidateWindowFull,
+        snapshot, relevance, normalization: e.profile.normalization,
+      });
     }catch(error){
-      // A lifecycle/validation/authorization outcome during or after the wait (e.g. the requested project was deleted
-      // meanwhile: PROJECT_DELETED) is the answer, not provider degradation.
-      if(isDeterministicReadError(error))throw error;
-      const code=isRetrievalDegradation(error.code)?error.code:'VECTOR_UNAVAILABLE';
-      if(mode==='semantic')throw Object.assign(new Error('Semantic retrieval unavailable.'),{statusCode:503,code:'SEMANTIC_UNAVAILABLE',errorCode:'SEMANTIC_UNAVAILABLE',degradation_code:code});
-      lexical=this.store.queryMemories(auth,{...payload,limit});
-      lexical.retrieval={...lexical.retrieval,mode,requested_mode:mode,effective_mode:'lexical',degraded:true,fallback:'lexical',degradation_code:code};return lexical;
+      return vectorFallback(this.store, auth, payload, mode, error);
     }
   }
 }

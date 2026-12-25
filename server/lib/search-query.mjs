@@ -1,4 +1,5 @@
 // Query-time relevance only: the lossless v3 token projection and stored memories stay intact.
+export const MATCH_PRIORITY = Object.freeze({ raw_query: 0, original_terms: 1, alias: 2, semantic: 3 });
 export const normalizeSearch = value => String(value ?? '').normalize('NFKC').toLowerCase();
 // Exact concept identity across the graph, library facets, lexical filters and vector hydration. This only
 // folds presentation differences; it never stems a keyword or treats an identifier prefix as an equal label.
